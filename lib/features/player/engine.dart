@@ -196,6 +196,7 @@ class MpvEngine extends VideoEngine {
   late final mpv.Player _player;
   late final VideoController _controller;
   final _subscriptions = <StreamSubscription<dynamic>>[];
+  BoxFit _fit = BoxFit.contain;
   @override
   Engine get type => Engine.mpv;
 
@@ -231,7 +232,8 @@ class MpvEngine extends VideoEngine {
   }
 
   @override
-  Widget surface() => Video(controller: _controller, controls: NoVideoControls);
+  Widget surface() =>
+      Video(controller: _controller, controls: NoVideoControls, fit: _fit);
 
   @override
   Future<void> command(String action, [Object? value]) async {
@@ -268,6 +270,13 @@ class MpvEngine extends VideoEngine {
         if (!closed) await _player.play();
       case 'speed':
         await _player.setRate(speed);
+      case 'resize':
+        _fit = switch (value as String?) {
+          'fill' => BoxFit.cover,
+          'stretch' => BoxFit.fill,
+          _ => BoxFit.contain,
+        };
+        publish();
       case 'seek':
         await _player.seek(Duration(milliseconds: value as int));
       case 'track':

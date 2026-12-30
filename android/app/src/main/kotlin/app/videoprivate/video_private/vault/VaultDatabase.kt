@@ -81,6 +81,7 @@ interface VaultSpaceDatabase {
     fun listVaultItems(): List<VaultItemRecord>
     fun listAllVaultItems(): List<VaultItemRecord>
     fun getVaultItem(itemId: String): VaultItemRecord?
+    fun findCommittedBySha256AndSize(sha256Hex: String, plaintextSize: Long): VaultItemRecord?
     fun upsertDeleteRequest(request: DeleteRequestRecord)
     fun getDeleteRequest(requestId: String): DeleteRequestRecord?
     fun listPendingDeleteRequests(): List<DeleteRequestRecord>
@@ -223,6 +224,15 @@ class SqlCipherSpaceDatabase private constructor(
 
     override fun getVaultItem(itemId: String): VaultItemRecord? {
         val out = queryItems("WHERE id = ? AND status = 'COMMITTED' LIMIT 1", arrayOf(itemId))
+        return out.firstOrNull()
+    }
+
+    override fun findCommittedBySha256AndSize(sha256Hex: String, plaintextSize: Long): VaultItemRecord? {
+        if (sha256Hex.isEmpty()) return null
+        val out = queryItems(
+            "WHERE status = 'COMMITTED' AND sha256_hex = ? AND plaintext_size = ? LIMIT 1",
+            arrayOf(sha256Hex, plaintextSize.toString())
+        )
         return out.firstOrNull()
     }
 

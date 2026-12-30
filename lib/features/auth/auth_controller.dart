@@ -15,6 +15,7 @@ class AuthState {
     this.autoLockSeconds = 0,
     this.sessionId,
     this.role,
+    this.pendingShareCount = 0,
     this.privacyVeil = false,
     this.busy = false,
     this.errorMessage,
@@ -25,6 +26,7 @@ class AuthState {
   final int autoLockSeconds;
   final String? sessionId;
   final String? role;
+  final int pendingShareCount;
   final bool privacyVeil;
   final bool busy;
   final String? errorMessage;
@@ -38,6 +40,7 @@ class AuthState {
     String? sessionId,
     bool clearSession = false,
     String? role,
+    int? pendingShareCount,
     bool? privacyVeil,
     bool? busy,
     String? errorMessage,
@@ -48,6 +51,7 @@ class AuthState {
     autoLockSeconds: autoLockSeconds ?? this.autoLockSeconds,
     sessionId: clearSession ? null : (sessionId ?? this.sessionId),
     role: clearSession ? null : (role ?? this.role),
+    pendingShareCount: pendingShareCount ?? this.pendingShareCount,
     privacyVeil: privacyVeil ?? this.privacyVeil,
     busy: busy ?? this.busy,
     errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
@@ -79,7 +83,13 @@ class AuthController extends Notifier<AuthState> {
   AuthState build() {
     final service = ref.read(vaultServiceProvider);
     service.setOnNativeScreenLocked(onNativeScreenLock);
-    ref.onDispose(() => service.setOnNativeScreenLocked(null));
+    service.setOnPendingShares((count) {
+      if (ref.mounted) state = state.copyWith(pendingShareCount: count);
+    });
+    ref.onDispose(() {
+      service.setOnNativeScreenLocked(null);
+      service.setOnPendingShares(null);
+    });
     return const AuthState(phase: AuthPhase.loading);
   }
 
@@ -88,8 +98,9 @@ class AuthController extends Notifier<AuthState> {
     _bootstrapped = true;
     try {
       final snap = await _service.status();
+      final shares = await _service.pendingShareCount();
       if (!ref.mounted) return;
-      _applySnapshot(snap);
+      _applySnapshot(snap, pendingShareCount: shares);
     } catch (_) {
       if (!ref.mounted) return;
       state = state.copyWith(
@@ -141,7 +152,9 @@ class AuthController extends Notifier<AuthState> {
       _backgroundedAt = null;
       switch (res.outcome) {
         case VaultUnlockResult.success:
-          _applySnapshot(res.snapshot);
+          final shares = await _service.pendingShareCount();
+          if (!ref.mounted) return false;
+          _applySnapshot(res.snapshot, pendingShareCount: shares);
           return true;
         case VaultUnlockResult.invalid:
           state = state.copyWith(
@@ -226,6 +239,72 @@ class AuthController extends Notifier<AuthState> {
     } catch (_) {
       return false;
     }
+  }
+
+  Future<String?> configureDecoyPassword({
+    required String realPassword,
+    required String decoyPassword,
+  }) async {
+    final sid = state.sessionId;
+    if (!state.isUnlocked || sid == null || state.role != 'real') {
+      return '仅主空间可管理此项。';
+    }
+    try {
+      final snap = await _service.configureDecoyPassword(
+        sessionId: sid,
+        realPassword: realPassword,
+        decoyPassword: decoyPassword,
+      );
+      if (!ref.mounted) return null;
+      _applySnapshot(snap);
+      return null;
+    } on VaultException catch (e) {
+      return switch (e.code) {
+        'invalid_password' => '主登录密码不正确。',
+        'invalid_argument' => '伪装密码不能与主密码相同或为空。',
+        'locked' => '会话已锁定，请重新登录。',
+        _ => '设置伪装空间密码失败，请重试。',
+      };
+    } catch (_) {
+      return '设置伪装空间密码失败，请重试。';
+    }
+  }
+
+  Future<String?> disableDecoySpace({required String realPassword}) async {
+    final sid = state.sessionId;
+    if (!state.isUnlocked || sid == null || state.role != 'real') {
+      return '仅主空间可管理此项。';
+    }
+    try {
+      final snap = await _service.disableDecoySpace(
+        sessionId: sid,
+        realPassword: realPassword,
+      );
+      if (!ref.mounted) return null;
+      _applySnapshot(snap);
+      return null;
+    } on VaultException catch (e) {
+      return switch (e.code) {
+        'invalid_password' => '主登录密码不正确。',
+        'locked' => '会话已锁定，请重新登录。',
+        _ => '停用伪装空间失败，请重试。',
+      };
+    } catch (_) {
+      return '停用伪装空间失败，请重试。';
+    }
+  }
+
+  Future<void> dismissPendingShares() async {
+    await _service.dismissPendingShares();
+    if (ref.mounted) state = state.copyWith(pendingShareCount: 0);
+  }
+
+  Future<ShareImportSummary?> importPendingShares() async {
+    final sid = state.sessionId;
+    if (!state.isUnlocked || sid == null) return null;
+    final summary = await _service.importPendingShares(sid);
+    if (ref.mounted) state = state.copyWith(pendingShareCount: 0);
+    return summary;
   }
 
   Future<void> lockNow({bool keepVeil = false}) async {
@@ -323,7 +402,11 @@ class AuthController extends Notifier<AuthState> {
     }
   }
 
-  void _applySnapshot(VaultSnapshot snap, {bool? keepVeil}) {
+  void _applySnapshot(
+    VaultSnapshot snap, {
+    bool? keepVeil,
+    int? pendingShareCount,
+  }) {
     final phase = switch (snap.storeStatus) {
       VaultStoreStatus.uninitialized => AuthPhase.uninitialized,
       VaultStoreStatus.corrupted => AuthPhase.corrupted,
@@ -339,6 +422,7 @@ class AuthController extends Notifier<AuthState> {
       sessionId: phase == AuthPhase.unlocked ? snap.sessionId : null,
       clearSession: phase != AuthPhase.unlocked,
       role: phase == AuthPhase.unlocked ? snap.role : null,
+      pendingShareCount: pendingShareCount ?? state.pendingShareCount,
       privacyVeil: keepVeil ?? state.privacyVeil,
       busy: false,
       clearError: true,

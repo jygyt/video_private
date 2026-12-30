@@ -128,6 +128,11 @@ private class InMemoryVaultSpaceDb : VaultSpaceDatabase {
         return items[itemId]
     }
 
+    override fun findCommittedBySha256AndSize(sha256Hex: String, plaintextSize: Long): VaultItemRecord? {
+        check(!closed)
+        return items.values.firstOrNull { it.sha256Hex == sha256Hex && it.plaintextSize == plaintextSize }
+    }
+
     override fun upsertDeleteRequest(request: DeleteRequestRecord) {
         check(!closed)
     }

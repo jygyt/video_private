@@ -2,6 +2,8 @@ package app.videoprivate.video_private
 
 import android.Manifest
 import android.app.Activity
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -10,6 +12,7 @@ import android.content.IntentSender
 import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.media.AudioManager
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
@@ -47,6 +50,7 @@ class MainActivity : FlutterActivity() {
     private var pendingVaultExport: PendingExportRequest? = null
     private var pendingDeleteLatch: CountDownLatch? = null
     private val pendingDeleteApproved = AtomicBoolean(false)
+    private val pendingSharedUris = mutableListOf<Uri>()
     private val worker = Executors.newSingleThreadExecutor()
     private val vaultWorker = Executors.newFixedThreadPool(4)
     private lateinit var vaultManager: VaultSessionManager
@@ -83,6 +87,7 @@ class MainActivity : FlutterActivity() {
         vaultManager = VaultSessionManager(noBackupFilesDir)
         sourceAccessor = AndroidSourceFileAccessor(this, ::launchDeleteIntentSenderAndAwait)
         super.onCreate(savedInstanceState)
+        captureSharedIntent(intent)
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
@@ -106,6 +111,9 @@ class MainActivity : FlutterActivity() {
         MethodChannel(messenger, "vp/scanner").setMethodCallHandler { call, result ->
             handleScannerCall(call, result)
         }
+        MethodChannel(messenger, "vp/device").setMethodCallHandler { call, result ->
+            handleDeviceCall(call, result)
+        }
         MethodChannel(messenger, "vp/files").setMethodCallHandler { call, result ->
             when {
                 call.method != "pick" -> result.notImplemented()
@@ -121,7 +129,8 @@ class MainActivity : FlutterActivity() {
                     }
                     try {
                         startActivityForResult(request, OPEN_VIDEO)
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        recordDebugThrowable("pick_launch", t)
                         pendingPick = null
                         result.error("unavailable", null, null)
                     }
@@ -192,6 +201,7 @@ class MainActivity : FlutterActivity() {
                 }
                 vaultWorker.execute {
                     var importedCount = 0
+                    var skippedCount = 0
                     var failedCount = 0
                     var deletedCount = 0
                     var keptCount = 0
@@ -209,7 +219,7 @@ class MainActivity : FlutterActivity() {
                                 continue
                             }
                             try {
-                                val record = if (kind == "m3u8_bundle") {
+                                val checkResult = if (kind == "m3u8_bundle") {
                                     val parsed = M3u8Parser.parseLocalPlaylist(file)
                                         ?: throw IllegalStateException("Invalid M3U8 bundle")
                                     val probe = parsed.segments.firstOrNull()?.let { firstSeg ->
@@ -221,7 +231,7 @@ class MainActivity : FlutterActivity() {
                                         "$displayName.ts"
                                     }
                                     M3u8PlaylistInputStream(parsed).use { stream ->
-                                        vaultManager.importCopyOnly(
+                                        vaultManager.importCopyOnlyChecked(
                                             sessionId = sessionId,
                                             videoStream = stream,
                                             metadata = VprivWriteMeta(
@@ -235,7 +245,8 @@ class MainActivity : FlutterActivity() {
                                                 thumbnailMime = if (probe?.thumbnailJpeg != null) "image/jpeg" else null
                                             ),
                                             thumbnailBytes = probe?.thumbnailJpeg,
-                                            sourceUri = "${LocalFileSourceAccessor.SCHEME_M3U8}${file.canonicalPath}"
+                                            sourceUri = "${LocalFileSourceAccessor.SCHEME_M3U8}${file.canonicalPath}",
+                                            skipIfDuplicate = true
                                         )
                                     }
                                 } else {
@@ -243,7 +254,7 @@ class MainActivity : FlutterActivity() {
                                     val resolvedExt = ext.ifBlank { file.extension.lowercase() }
                                     val resolvedMime = mime.ifBlank { LocalVideoScanner.mimeForExt(resolvedExt) }
                                     FileInputStream(file).use { stream ->
-                                        vaultManager.importCopyOnly(
+                                        vaultManager.importCopyOnlyChecked(
                                             sessionId = sessionId,
                                             videoStream = stream,
                                             metadata = VprivWriteMeta(
@@ -256,16 +267,27 @@ class MainActivity : FlutterActivity() {
                                                 thumbnailMime = if (probe.thumbnailJpeg != null) "image/jpeg" else null
                                             ),
                                             thumbnailBytes = probe.thumbnailJpeg,
-                                            sourceUri = "${LocalFileSourceAccessor.SCHEME_FILE}${file.canonicalPath}"
+                                            sourceUri = "${LocalFileSourceAccessor.SCHEME_FILE}${file.canonicalPath}",
+                                            skipIfDuplicate = true
                                         )
                                     }
                                 }
-                                importedCount++
-                                if (deleteAfterVerify) {
-                                    val del = vaultManager.deleteOriginalVerified(sessionId, record.id, sourceAccessor)
-                                    if (del.deleteStatus == DeleteStatus.DELETED) deletedCount++ else keptCount++
-                                } else {
+                                if (checkResult.duplicateSkipped) {
+                                    // Spec §5.3.2 #4 / I05: never delete original when skipped as duplicate!
+                                    skippedCount++
                                     keptCount++
+                                } else {
+                                    importedCount++
+                                    if (deleteAfterVerify) {
+                                        val del = vaultManager.deleteOriginalVerified(
+                                            sessionId,
+                                            checkResult.record.id,
+                                            sourceAccessor
+                                        )
+                                        if (del.deleteStatus == DeleteStatus.DELETED) deletedCount++ else keptCount++
+                                    } else {
+                                        keptCount++
+                                    }
                                 }
                             } catch (_: SecurityException) {
                                 runOnUiThread { result.error("locked", null, null) }
@@ -276,6 +298,7 @@ class MainActivity : FlutterActivity() {
                         }
                         val summary = mapOf(
                             "imported" to importedCount,
+                            "skipped" to skippedCount,
                             "failed" to failedCount,
                             "deleted" to deletedCount,
                             "kept" to keptCount
@@ -369,7 +392,8 @@ class MainActivity : FlutterActivity() {
                 }
                 try {
                     startActivityForResult(intent, IMPORT_VAULT_VIDEO)
-                } catch (_: Throwable) {
+                } catch (t: Throwable) {
+                    recordDebugThrowable("vault_import_launch", t)
                     pendingVaultImport = null
                     result.error("unavailable", null, null)
                 }
@@ -504,6 +528,74 @@ class MainActivity : FlutterActivity() {
                         val text = readAndClearDebugCrash()
                         runOnUiThread { result.success(text) }
                     }
+                    "configureDecoyPassword" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val realPwd = (call.argument<String>("realPassword") ?: "").toCharArray()
+                        val decoyPwd = (call.argument<String>("decoyPassword") ?: "").toCharArray()
+                        val map = vaultManager.configureDecoyPassword(sessionId, realPwd, decoyPwd).toMap()
+                        runOnUiThread { result.success(map) }
+                    }
+                    "disableDecoySpace" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val realPwd = (call.argument<String>("realPassword") ?: "").toCharArray()
+                        val map = vaultManager.disableDecoySpace(sessionId, realPwd).toMap()
+                        runOnUiThread { result.success(map) }
+                    }
+                    "pendingShareCount" -> {
+                        val count = synchronized(pendingSharedUris) { pendingSharedUris.size }
+                        runOnUiThread { result.success(count) }
+                    }
+                    "dismissPendingShares" -> {
+                        synchronized(pendingSharedUris) { pendingSharedUris.clear() }
+                        runOnUiThread { result.success(null) }
+                    }
+                    "importPendingShares" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val uris = synchronized(pendingSharedUris) {
+                            val copy = pendingSharedUris.toList()
+                            pendingSharedUris.clear()
+                            copy
+                        }
+                        var imported = 0
+                        var skipped = 0
+                        var failed = 0
+                        for (uri in uris) {
+                            try {
+                                val (displayName, mime) = queryDisplayNameAndMime(uri)
+                                val ext = displayName.substringAfterLast('.', "").lowercase()
+                                val probe = extractInMemoryVideoProbe(uri)
+                                val stream = contentResolver.openInputStream(uri)
+                                    ?: throw IllegalStateException("Cannot open shared stream")
+                                val res = stream.use { input ->
+                                    vaultManager.importCopyOnlyChecked(
+                                        sessionId = sessionId,
+                                        videoStream = input,
+                                        metadata = VprivWriteMeta(
+                                            originalName = displayName,
+                                            ext = ext,
+                                            mime = mime,
+                                            durationMs = probe.durationMs,
+                                            width = probe.width,
+                                            height = probe.height,
+                                            thumbnailMime = if (probe.thumbnailJpeg != null) "image/jpeg" else null
+                                        ),
+                                        thumbnailBytes = probe.thumbnailJpeg,
+                                        // Shared read-only URIs never carry delete authorization.
+                                        sourceUri = null,
+                                        skipIfDuplicate = true
+                                    )
+                                }
+                                if (res.duplicateSkipped) skipped++ else imported++
+                            } catch (sec: SecurityException) {
+                                throw sec
+                            } catch (_: Throwable) {
+                                failed++
+                            }
+                        }
+                        runOnUiThread {
+                            result.success(mapOf("imported" to imported, "skipped" to skipped, "failed" to failed))
+                        }
+                    }
                     "saveHistory" -> {
                         val sessionId = call.argument<String>("sessionId") ?: ""
                         val keyHash = call.argument<String>("keyHash") ?: ""
@@ -552,7 +644,8 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> super.onActivityResult(requestCode, resultCode, data)
             }
-        } catch (_: Throwable) {
+        } catch (t: Throwable) {
+            recordDebugThrowable("onActivityResult_$requestCode", t)
             pendingPick?.let { p ->
                 pendingPick = null
                 runCatching { p.error("picker_failed", null, null) }
@@ -745,43 +838,185 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun installDebugCrashRecorder() {
-        val isDebug = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (!isDebug) return
-        val previous = Thread.getDefaultUncaughtExceptionHandler()
-        val crashFile = File(noBackupFilesDir, "debug_last_crash.txt")
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            runCatching {
-                val sb = StringBuilder()
-                sb.append("Thread: ").append(thread.name).append('\n')
-                var cur: Throwable? = throwable
-                var depth = 0
-                while (cur != null && depth < 3) {
-                    if (depth > 0) sb.append("Caused by: ")
-                    sb.append(cur.javaClass.name).append('\n')
-                    cur.stackTrace.take(12).forEach { frame ->
-                        sb.append("  at ")
-                            .append(frame.className).append('.')
-                            .append(frame.methodName)
-                            .append('(').append(frame.fileName ?: "?").append(':').append(frame.lineNumber).append(")\n")
-                    }
-                    cur = cur.cause
-                    depth++
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        captureSharedIntent(intent)
+    }
+
+    private fun captureSharedIntent(intent: Intent?) {
+        if (intent == null) return
+        val incoming = linkedSetOf<Uri>()
+        when (intent.action) {
+            Intent.ACTION_SEND -> {
+                val uri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableExtra(Intent.EXTRA_STREAM)
                 }
-                crashFile.writeText(sb.toString())
+                if (uri != null && uri.scheme == "content") incoming.add(uri)
             }
+            Intent.ACTION_SEND_MULTIPLE -> {
+                val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM, Uri::class.java)
+                } else {
+                    @Suppress("DEPRECATION")
+                    intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM)
+                }
+                list?.filter { it.scheme == "content" }?.forEach { incoming.add(it) }
+            }
+            Intent.ACTION_VIEW -> {
+                val uri = intent.data
+                if (uri != null && uri.scheme == "content") incoming.add(uri)
+            }
+        }
+        if (incoming.isEmpty()) return
+        val total = synchronized(pendingSharedUris) {
+            pendingSharedUris.clear()
+            pendingSharedUris.addAll(incoming)
+            pendingSharedUris.size
+        }
+        // Only emit count; never read or expose shared filenames before unlock!
+        runOnUiThread {
+            vaultEventsChannel?.invokeMethod("pending_share", total)
+        }
+    }
+
+    private fun handleDeviceCall(call: MethodCall, result: MethodChannel.Result) {
+        try {
+            val audio = getSystemService(Context.AUDIO_SERVICE) as AudioManager
+            when (call.method) {
+                "getVolume" -> {
+                    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val cur = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+                    result.success(cur.toDouble() / max.toDouble())
+                }
+                "setVolume" -> {
+                    val value = ((call.arguments as? Number)?.toDouble() ?: 0.5).coerceIn(0.0, 1.0)
+                    val max = audio.getStreamMaxVolume(AudioManager.STREAM_MUSIC).coerceAtLeast(1)
+                    val target = (value * max).toInt().coerceIn(0, max)
+                    audio.setStreamVolume(AudioManager.STREAM_MUSIC, target, 0)
+                    result.success(target.toDouble() / max.toDouble())
+                }
+                "getBrightness" -> {
+                    val lp = window.attributes
+                    val value = if (lp.screenBrightness < 0f) 0.5 else lp.screenBrightness.toDouble()
+                    result.success(value.coerceIn(0.0, 1.0))
+                }
+                "setBrightness" -> {
+                    val raw = (call.arguments as? Number)?.toFloat() ?: -1f
+                    val lp = window.attributes
+                    lp.screenBrightness = if (raw < 0f) WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE else raw.coerceIn(0.01f, 1f)
+                    window.attributes = lp
+                    result.success(null)
+                }
+                else -> result.notImplemented()
+            }
+        } catch (_: Throwable) {
+            result.success(null)
+        }
+    }
+
+    private fun isDebugBuild(): Boolean =
+        (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+
+    private fun recordDebugThrowable(tag: String, throwable: Throwable) {
+        if (!isDebugBuild()) return
+        val crashFile = File(noBackupFilesDir, "debug_last_crash.txt")
+        runCatching {
+            val text = formatSanitizedThrowable(tag, throwable)
+            java.io.FileOutputStream(crashFile).use { fos ->
+                fos.write(text.toByteArray(Charsets.UTF_8))
+                fos.flush()
+                fos.fd.sync()
+            }
+        }
+    }
+
+    private fun formatSanitizedThrowable(tag: String, throwable: Throwable): String {
+        val sb = StringBuilder()
+        sb.append("[Debug Crash] ").append(tag)
+            .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n")
+        var cur: Throwable? = throwable
+        var depth = 0
+        while (cur != null && depth < 4) {
+            if (depth > 0) sb.append("Caused by: ")
+            sb.append(cur.javaClass.name).append('\n')
+            cur.stackTrace.take(18).forEach { frame ->
+                sb.append("  at ")
+                    .append(frame.className).append('.')
+                    .append(frame.methodName)
+                    .append('(').append(frame.fileName ?: "?").append(':').append(frame.lineNumber).append(")\n")
+            }
+            cur = cur.cause
+            depth++
+        }
+        return sb.toString()
+    }
+
+    private fun installDebugCrashRecorder() {
+        if (!isDebugBuild()) return
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            recordDebugThrowable("Uncaught/${thread.name}", throwable)
             previous?.uncaughtException(thread, throwable)
         }
     }
 
     private fun readAndClearDebugCrash(): String? {
-        val isDebug = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-        if (!isDebug) return null
+        if (!isDebugBuild()) return null
         val crashFile = File(noBackupFilesDir, "debug_last_crash.txt")
-        if (!crashFile.isFile) return null
-        val text = runCatching { crashFile.readText() }.getOrNull()
-        runCatching { crashFile.delete() }
-        return text
+        if (crashFile.isFile) {
+            val text = runCatching { crashFile.readText() }.getOrNull()
+            runCatching { crashFile.delete() }
+            if (!text.isNullOrBlank()) return text
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            return readLatestNativeExitReason()
+        }
+        return null
+    }
+
+    private fun readLatestNativeExitReason(): String? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
+        return runCatching {
+            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
+            val reasons = am.getHistoricalProcessExitReasons(packageName, 0, 5)
+            val crashExit = reasons.firstOrNull { info ->
+                info.reason == ApplicationExitInfo.REASON_CRASH ||
+                    info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
+                    info.reason == ApplicationExitInfo.REASON_ANR
+            } ?: return null
+            val tsFile = File(noBackupFilesDir, "debug_last_exit_ts.txt")
+            val lastSeen = runCatching { tsFile.readText().trim().toLong() }.getOrDefault(0L)
+            if (crashExit.timestamp <= lastSeen) return null
+            runCatching { tsFile.writeText(crashExit.timestamp.toString()) }
+
+            val reasonName = when (crashExit.reason) {
+                ApplicationExitInfo.REASON_CRASH -> "REASON_CRASH"
+                ApplicationExitInfo.REASON_CRASH_NATIVE -> "REASON_CRASH_NATIVE"
+                ApplicationExitInfo.REASON_ANR -> "REASON_ANR"
+                else -> "REASON_${crashExit.reason}"
+            }
+            val sb = StringBuilder()
+            sb.append("[Android ProcessExit] ").append(reasonName)
+                .append(" status=").append(crashExit.status)
+                .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n")
+            val desc = crashExit.description?.replace(Regex("(/[^\\s:]+)+"), "<path>")
+            if (!desc.isNullOrBlank()) sb.append("Desc: ").append(desc.take(300)).append('\n')
+            val traceHead = runCatching {
+                crashExit.traceInputStream?.bufferedReader()?.use { reader ->
+                    val lines = mutableListOf<String>()
+                    repeat(25) {
+                        val line = reader.readLine() ?: return@repeat
+                        lines.add(line.replace(Regex("(/[^\\s:]+)+"), "<path>"))
+                    }
+                    lines.joinToString("\n")
+                }
+            }.getOrNull()
+            if (!traceHead.isNullOrBlank()) sb.append(traceHead)
+            sb.toString()
+        }.getOrNull()
     }
 
     private fun launchDeleteIntentSenderAndAwait(sender: IntentSender): Boolean {

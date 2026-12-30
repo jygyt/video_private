@@ -17,6 +17,7 @@ import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import app.videoprivate.video_private.vault.VaultSessionManager
 import app.videoprivate.video_private.vault.VprivAwareDataSourceFactory
@@ -110,6 +111,13 @@ private class MediaSurface(
                     "pause" -> exo.pause()
                     "seek" -> exo.seekTo((call.arguments as Number).toLong())
                     "speed" -> exo.setPlaybackSpeed((call.arguments as Number).toFloat())
+                    "resize" -> {
+                        surface.resizeMode = when (call.arguments as? String) {
+                            "fill" -> AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                            "stretch" -> AspectRatioFrameLayout.RESIZE_MODE_FILL
+                            else -> AspectRatioFrameLayout.RESIZE_MODE_FIT
+                        }
+                    }
                     "track" -> selectTrack(call.arguments as String)
                     "close" -> dispose()
                     else -> {

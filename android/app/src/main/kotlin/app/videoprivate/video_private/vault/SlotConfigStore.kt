@@ -242,6 +242,107 @@ class SlotConfigStore(
         )
     }
 
+    fun configureDecoyPassword(realPassword: CharArray, decoyPassword: CharArray) = synchronized(lock) {
+        require(decoyPassword.isNotEmpty()) { "Decoy password must not be empty" }
+        if (realPassword.contentEquals(decoyPassword)) {
+            throw IllegalArgumentException("Decoy password must differ from primary password")
+        }
+        if (inspect().status != StoreStatus.READY) {
+            throw IllegalStateException("Vault is not ready")
+        }
+        val existing = parseConfig(configFile.readBytes())
+        val realOutcome = evaluateSlots(existing, realPassword)
+        if (realOutcome !is UnlockOutcome.Success || realOutcome.slot.slotIndex != 0 || realOutcome.slot.role != SpaceRole.REAL) {
+            if (realOutcome is UnlockOutcome.Success) realOutcome.slot.wipe()
+            throw InvalidCurrentPasswordException()
+        }
+        val realSlot = realOutcome.slot
+        val decoySpaceUuid = UUID.randomUUID()
+        val decoyVmk = VaultCrypto.randomBytes(32)
+        try {
+            val slot0Original = existing.slots[0].rawBytes.copyOf()
+            val slot1 = buildEncryptedSlot(
+                slotIndex = 1,
+                password = decoyPassword,
+                role = SpaceRole.DECOY,
+                spaceUuid = decoySpaceUuid,
+                vmk = decoyVmk
+            )
+            val updatedBytes = serializeConfig(
+                displayName = existing.displayName,
+                autoLockSeconds = existing.autoLockSeconds,
+                slots = listOf(existing.slots[0], slot1)
+            )
+            writeAtomicAndVerify(
+                bytes = updatedBytes,
+                verifyCandidate = { candidate ->
+                    if (!candidate.slots[0].rawBytes.contentEquals(slot0Original)) {
+                        throw IllegalStateException("Primary slot mutated unexpectedly")
+                    }
+                    val verifyReal = evaluateSlots(candidate, realPassword)
+                    if (verifyReal !is UnlockOutcome.Success || !verifyReal.slot.vmk.contentEquals(realSlot.vmk)) {
+                        if (verifyReal is UnlockOutcome.Success) verifyReal.slot.wipe()
+                        throw IllegalStateException("Primary verification failed after decoy update")
+                    }
+                    verifyReal.slot.wipe()
+                    val verifyDecoy = evaluateSlots(candidate, decoyPassword)
+                    if (verifyDecoy !is UnlockOutcome.Success ||
+                        verifyDecoy.slot.slotIndex != 1 ||
+                        verifyDecoy.slot.role != SpaceRole.DECOY ||
+                        !verifyDecoy.slot.vmk.contentEquals(decoyVmk)
+                    ) {
+                        if (verifyDecoy is UnlockOutcome.Success) verifyDecoy.slot.wipe()
+                        throw IllegalStateException("Decoy verification failed")
+                    }
+                    verifyDecoy.slot.wipe()
+                },
+                beforeAtomicReplace = null
+            )
+        } finally {
+            realSlot.wipe()
+            VaultCrypto.wipe(decoyVmk)
+        }
+    }
+
+    fun disableDecoySpace(realPassword: CharArray) = synchronized(lock) {
+        if (inspect().status != StoreStatus.READY) {
+            throw IllegalStateException("Vault is not ready")
+        }
+        val existing = parseConfig(configFile.readBytes())
+        val realOutcome = evaluateSlots(existing, realPassword)
+        if (realOutcome !is UnlockOutcome.Success || realOutcome.slot.slotIndex != 0 || realOutcome.slot.role != SpaceRole.REAL) {
+            if (realOutcome is UnlockOutcome.Success) realOutcome.slot.wipe()
+            throw InvalidCurrentPasswordException()
+        }
+        val realSlot = realOutcome.slot
+        try {
+            val slot0Original = existing.slots[0].rawBytes.copyOf()
+            val placeholder = buildPlaceholderSlot()
+            val updatedBytes = serializeConfig(
+                displayName = existing.displayName,
+                autoLockSeconds = existing.autoLockSeconds,
+                slots = listOf(existing.slots[0], placeholder)
+            )
+            writeAtomicAndVerify(
+                bytes = updatedBytes,
+                verifyCandidate = { candidate ->
+                    if (!candidate.slots[0].rawBytes.contentEquals(slot0Original)) {
+                        throw IllegalStateException("Primary slot mutated unexpectedly")
+                    }
+                    val verifyReal = evaluateSlots(candidate, realPassword)
+                    if (verifyReal !is UnlockOutcome.Success || !verifyReal.slot.vmk.contentEquals(realSlot.vmk)) {
+                        if (verifyReal is UnlockOutcome.Success) verifyReal.slot.wipe()
+                        throw IllegalStateException("Primary verification failed after disabling decoy")
+                    }
+                    verifyReal.slot.wipe()
+                },
+                beforeAtomicReplace = null
+            )
+        } finally {
+            realSlot.wipe()
+        }
+    }
+
     private fun evaluateSlots(parsed: ParsedConfig, password: CharArray): UnlockOutcome {
         val matches = mutableListOf<UnlockedSlot>()
         for (slotIndex in 0 until SLOT_COUNT) {

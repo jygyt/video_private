@@ -119,6 +119,11 @@ private class FakeSpaceDatabase(
         return null
     }
 
+    override fun findCommittedBySha256AndSize(sha256Hex: String, plaintextSize: Long): VaultItemRecord? {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return null
+    }
+
     override fun upsertDeleteRequest(request: DeleteRequestRecord) {
         check(!closedAndCheckpointed) { "Database already closed" }
     }

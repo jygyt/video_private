@@ -1,17 +1,22 @@
-# Video Private · Android 私密视频库与全格式本地播放器
+# Video Private · Android 私密双空间与全格式本地播放器
 
-这是 [设计文档](docs/superpowers/specs/2026-12-30-video-private-design.md) 中 **Phase 1A（普通双内核播放）+ Phase 1B（单空间离线隐私基座）+ Phase 1C（`.vpriv` v1 仅复制入库、私密流播放与解密导出）+ Phase 1D（故障恢复、健康检查/无库重建索引与全量复核安全删原片）** 的实现进度。
+这是 [设计文档](docs/superpowers/specs/2026-12-30-video-private-design.md) 中 **Phase 1A–1D + Phase 2** 的完整 Android 实现进度。
 
 ## 当前已实现能力
 
-- **离线登录、原生密钥托管与防扫描隔离（Phase 1B）**：冷启动、系统锁屏（`ACTION_SCREEN_OFF` 零宽限）及后台超时后强制回登录页；32B VMK 仅由原生 Kotlin 内存托管，双槽定长配置与 SQLCipher 4.22 加密库强制存储在内部私有沙盒 `noBackupFilesDir`（严禁 `/Android/data/` 外部目录与明文 `SharedPreferences`）；配置 `allowBackup="false"`、`fullBackupContent` 与 `dataExtractionRules` 排除全部云备份与设备迁移，窗口启用 `FLAG_SECURE` 且原生 Media3 `SurfaceView` 挂载前调用 `setSecure(true)`。
-- **`.vpriv` v1 加密容器与双内核私密流式解密播放（Phase 1C）**：64 KiB 分块 AES-256-GCM、`HKDF-SHA256` 四子密钥域隔离、完整 96 字节文件头 AAD 认证、加密缩略图与加密外挂字幕包；Media3 原生 `VprivAwareDataSourceFactory` 直读 `vpriv://`（无受支持音轨自动切换 `libmpv`），MPV 走 `127.0.0.1:0` 令牌鉴权 Range 代理；退出播放页或锁定立即断流吊销令牌。
-- **故障恢复、健康检查与无库重建索引（Phase 1D `R01–R03`）**：支持在设置页执行「空间健康检查与索引重建」，自动清理中断任务残片、补齐重命名后未提交的 `.vpriv` 索引、对缺失/损坏文件做异常标记并保留原损坏密文不自动删除；重建条目绝不继承删原片授权。
-- **全量复核永久删原片（Phase 1D `D01–D04`）**：导入默认仅复制保留原片；用户按条目触发「安全删除原片」并二次确认后，先后全量回读核验库内密文与原文件 SHA-256（拦截同长度内容替换与损坏密文），先落盘 `DELETE_UNKNOWN` 请求再通过 Android 永久删除接口执行一次（MediaStore API 30+ `createDeleteRequest` / API 29 `RecoverableSecurityException` / SAF `DocumentsContract.deleteDocument`，静态审计严禁 `createTrashRequest` 防进系统回收站），独立核查并展示原片删除与系统媒体索引状态；崩溃未决请求仅做查询核对、绝不自动重删。
+- **离线登录、伪装双空间与防扫描隔离（Phase 1B + Phase 2）**：
+  - 冷启动、系统锁屏（`ACTION_SCREEN_OFF` 零宽限）及后台超时强制返回登录页；32B VMK 仅原生内存托管，配置与 SQLCipher 4.22 加密库强制存储在内部私有沙盒 `noBackupFilesDir`（严禁 `/Android/data/` 外部目录与明文 `SharedPreferences`），全面排除云备份与设备迁移，窗口 `FLAG_SECURE` + 原生 `SurfaceView.setSecure(true)`。
+  - **伪装双空间（`A04`）**：主空间设置页可配置/停用独立访客密码（禁止与主密码相同，固定 384 字节双槽文件大小不变）；用访客密码解锁后挂载独立加密目录与独立 SQLCipher 数据库，界面与普通播放器一致、零伪装线索、锁定时自动清理跨空间 `SnackBar`。
+- **本地全盘 / 浏览器下载 / M3U8 聚合扫描与分享导入（Phase 2）**：
+  - 内置扫描中心支持按 **全部 / 浏览器下载 / M3U8 缓存** 筛选，自动把本地 `.m3u8` 与几百个 `.ts` 碎片（含本地 AES-128 `#EXT-X-KEY`）聚合成单条视频并流式加密合并为一个 `.vpriv`，支持空间内按 SHA-256 + 长度自动去重（跳过重复绝不删原片）。
+  - 支持从第三方浏览器/应用经系统「分享 / 打开方式（`ACTION_SEND` / `ACTION_SEND_MULTIPLE` / `ACTION_VIEW`）」唤起，解锁后再确认以仅复制方式导入当前空间。
+- **`.vpriv` v1 加密容器、故障恢复与全量复核删原片（Phase 1C + 1D）**：
+  - 64 KiB AES-256-GCM 分块、`HKDF-SHA256` 四子密钥域隔离、完整 96 字节头 AAD 认证、Media3 原生 `VprivAwareDataSourceFactory` 直读 + MPV `127.0.0.1:0` 令牌代理、逐字节一致解密导出、健康检查/无库重建索引（`R01–R03`）与禁回收站永久删原片（`D01–D04`）。
+- **影院级双内核播控（Phase 1A + Phase 2）**：
+  - Media3（含 `media3-exoplayer-hls`）原生 `SurfaceView` 优先，遇不支持视频或无受支持音轨自动切 `libmpv`；支持左侧上下滑调亮度、右侧上下滑调音量、左右横滑快进退预览、长按临时 `2.0×` 倍速、锁屏防误触、横竖屏一键切换与画面比例（适应/铺满/拉伸）。
+- **Debug 自动脱敏崩溃堆栈弹窗**：Debug 构建内置三层捕获（Kotlin 未捕获异常 + Android 11+ `ApplicationExitInfo` 原生退出回溯 + Dart 异常），闪退重开即在首屏自动弹窗并支持一键复制脱敏堆栈（Release 构建关闭）。
 
 ## 开发与构建
-
-本机使用 Flutter 3.50.4、Dart 3.14.4、JDK 17、Android SDK / Build Tools 36 和 NDK 28.2.13676358。主要原生依赖包括 Media3 1.9.2、`media_kit` 1.2.6、`sqlcipher-android` 4.22.0、`androidx.sqlite` 2.7.0 与 `argon2kt` 1.6.0。
 
 ```powershell
 flutter analyze
@@ -20,10 +25,9 @@ Push-Location android; .\gradlew.bat :app:testDebugUnitTest; Pop-Location
 flutter build apk --debug --target-platform android-arm64
 ```
 
-开发包输出路径：`build/app/outputs/flutter-apk/app-debug.apk`（仅 `arm64-v8a`，未配置发布签名）。
+开发包输出路径：`build/app/outputs/flutter-apk/app-debug.apk`（仅 `arm64-v8a`）。
 
-## 下一步（Phase 2 & Phase 3）
+## 下一步
 
-1. **Phase 2（伪装双空间与批量扫描）**：开放双空间伪装密码与独立 SQLCipher 分库、全盘/浏览器下载目录专项扫描与批量拉入队列、完整播控手势与 Media3 FFmpeg 音频扩展。
-2. **Phase 3（NAS 高清片源）**：接入 WebDAV / HTTP(S) 直链与 SMB v2/v3 只读流式播放及 16–32 MiB 环形预读缓冲。
-3. **真机专项实测**：在 Android 真机按设计文档 §6.2 逐项实测 `A01–A03`、`I01–I04`、`R01–R03`、`D01–D04`、`P01–P03` 与 HDR10/Dolby Vision 输出。
+1. **真机闪退根因秒级闭环**：安装当前最新 Debug 包复现一次，把自动弹出的脱敏崩溃堆栈贴给我即可立即精准修复。
+2. **Phase 3（NAS 高清片源）**：接入 WebDAV / HTTPS 直链与 SMB v2/v3 只读流式播放及 16–32 MiB 环形预读缓冲，补齐普通媒体画中画（PiP）与后台纯音频播放。

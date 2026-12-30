@@ -154,7 +154,9 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
         ..showSnackBar(
           SnackBar(
             content: Text(
-              '已入库 ${summary.imported} 项 · 已删原片 ${summary.deleted} 项 · 保留 ${summary.kept} 项'
+              '已入库 ${summary.imported} 项'
+              '${summary.skipped > 0 ? ' · 跳过重复 ${summary.skipped} 项' : ''}'
+              ' · 已删原片 ${summary.deleted} 项 · 保留 ${summary.kept} 项'
               '${summary.failed > 0 ? ' · 失败 ${summary.failed} 项' : ''}',
             ),
           ),

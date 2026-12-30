@@ -62,12 +62,14 @@ class ScannedMediaItem {
 class BatchImportSummary {
   const BatchImportSummary({
     required this.imported,
+    this.skipped = 0,
     required this.failed,
     required this.deleted,
     required this.kept,
   });
 
   final int imported;
+  final int skipped;
   final int failed;
   final int deleted;
   final int kept;
@@ -75,6 +77,7 @@ class BatchImportSummary {
   factory BatchImportSummary.fromMap(Map<Object?, Object?> map) =>
       BatchImportSummary(
         imported: (map['imported'] as num?)?.toInt() ?? 0,
+        skipped: (map['skipped'] as num?)?.toInt() ?? 0,
         failed: (map['failed'] as num?)?.toInt() ?? 0,
         deleted: (map['deleted'] as num?)?.toInt() ?? 0,
         kept: (map['kept'] as num?)?.toInt() ?? 0,

@@ -1,18 +1,48 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show PlatformDispatcher, kDebugMode;
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'features/auth/auth_controller.dart';
 import 'features/auth/auth_gate_page.dart';
+import 'features/auth/vault_service.dart';
 import 'features/library/library.dart';
 import 'features/library/library_page.dart';
 import 'features/player/player_page.dart';
 import 'features/scanner/scanner_page.dart';
 import 'features/settings/settings_page.dart';
 
-void main() => runApp(const ProviderScope(child: VideoPrivate()));
+final _debugCrashNotifier = ValueNotifier<String?>(null);
+final _messengerKey = GlobalKey<ScaffoldMessengerState>();
+
+void _recordSanitizedDartError(String tag, Object error, StackTrace? stack) {
+  if (!kDebugMode) return;
+  final lines = (stack?.toString() ?? '')
+      .split('\n')
+      .take(14)
+      .map((l) => l.replaceAll(RegExp(r'content://[^\s]+'), '<uri>'))
+      .join('\n');
+  _debugCrashNotifier.value = '[$tag] ${error.runtimeType}\n$lines';
+}
+
+void main() {
+  WidgetsFlutterBinding.ensureInitialized();
+  if (kDebugMode) {
+    final prevFlutter = FlutterError.onError;
+    FlutterError.onError = (details) {
+      _recordSanitizedDartError('FlutterError', details.exception, details.stack);
+      prevFlutter?.call(details);
+    };
+    PlatformDispatcher.instance.onError = (error, stack) {
+      _recordSanitizedDartError('DartError', error, stack);
+      return false;
+    };
+  }
+  runApp(const ProviderScope(child: VideoPrivate()));
+}
 
 class _AuthRouterRefresh extends ChangeNotifier {
   void trigger() => notifyListeners();
@@ -20,7 +50,12 @@ class _AuthRouterRefresh extends ChangeNotifier {
 
 final _router = Provider((ref) {
   final refresh = _AuthRouterRefresh();
-  ref.listen<AuthState>(authProvider, (_, _) => refresh.trigger());
+  ref.listen<AuthState>(authProvider, (prev, next) {
+    if (!next.isUnlocked || prev?.sessionId != next.sessionId) {
+      _messengerKey.currentState?.clearSnackBars();
+    }
+    refresh.trigger();
+  });
   final router = GoRouter(
     initialLocation: '/auth',
     refreshListenable: refresh,
@@ -61,16 +96,39 @@ class VideoPrivate extends ConsumerStatefulWidget {
 
 class _VideoPrivateState extends ConsumerState<VideoPrivate>
     with WidgetsBindingObserver {
+  bool _checkingCrash = false;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    Future.microtask(() => ref.read(authProvider.notifier).bootstrap());
+    Future.microtask(() async {
+      await ref.read(authProvider.notifier).bootstrap();
+      await _checkNativeDebugCrash();
+    });
+  }
+
+  Future<void> _checkNativeDebugCrash() async {
+    if (!kDebugMode || _checkingCrash || !mounted) return;
+    _checkingCrash = true;
+    try {
+      final trace = await ref.read(vaultServiceProvider).readDebugCrash();
+      if (mounted && trace != null && trace.trim().isNotEmpty) {
+        _debugCrashNotifier.value = trace;
+      }
+    } catch (_) {
+      // Ignore in widget tests or non-Android hosts.
+    } finally {
+      _checkingCrash = false;
+    }
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     unawaited(ref.read(authProvider.notifier).onLifecycleChanged(state));
+    if (state == AppLifecycleState.resumed) {
+      unawaited(_checkNativeDebugCrash());
+    }
   }
 
   @override
@@ -85,6 +143,7 @@ class _VideoPrivateState extends ConsumerState<VideoPrivate>
     final showVeil = ref.watch(authProvider.select((s) => s.privacyVeil));
     return MaterialApp.router(
       title: 'Video Private',
+      scaffoldMessengerKey: _messengerKey,
       debugShowCheckedModeBanner: false,
       routerConfig: ref.watch(_router),
       locale: const Locale('zh', 'CN'),
@@ -124,6 +183,90 @@ class _VideoPrivateState extends ConsumerState<VideoPrivate>
                   color: Color(0xffa5efd7),
                 ),
               ),
+            ),
+          if (kDebugMode)
+            ValueListenableBuilder<String?>(
+              valueListenable: _debugCrashNotifier,
+              builder: (ctx, crashText, _) {
+                if (crashText == null || crashText.isEmpty) {
+                  return const SizedBox.shrink();
+                }
+                return ColoredBox(
+                  color: Colors.black87,
+                  child: Center(
+                    child: ConstrainedBox(
+                      constraints: const BoxConstraints(
+                        maxWidth: 420,
+                        maxHeight: 540,
+                      ),
+                      child: Material(
+                        color: const Color(0xff171b21),
+                        borderRadius: BorderRadius.circular(16),
+                        child: Padding(
+                          padding: const EdgeInsets.all(20),
+                          child: Column(
+                            mainAxisSize: MainAxisSize.min,
+                            crossAxisAlignment: CrossAxisAlignment.stretch,
+                            children: [
+                              const Text(
+                                '上次崩溃堆栈（Debug 已脱敏）',
+                                style: TextStyle(
+                                  fontSize: 18,
+                                  fontWeight: FontWeight.w700,
+                                  color: Color(0xffff8a80),
+                                ),
+                              ),
+                              const SizedBox(height: 6),
+                              const Text(
+                                '不含文件名与密钥，请截图或点下方复制发给开发者定位根因。',
+                                style: TextStyle(
+                                  fontSize: 12,
+                                  color: Color(0xffa1a9b3),
+                                ),
+                              ),
+                              const SizedBox(height: 12),
+                              Flexible(
+                                child: SingleChildScrollView(
+                                  child: SelectableText(
+                                    crashText,
+                                    style: const TextStyle(
+                                      fontSize: 11,
+                                      fontFamily: 'monospace',
+                                      color: Colors.white,
+                                    ),
+                                  ),
+                                ),
+                              ),
+                              const SizedBox(height: 14),
+                              Row(
+                                mainAxisAlignment: MainAxisAlignment.end,
+                                children: [
+                                  TextButton(
+                                    onPressed: () {
+                                      unawaited(
+                                        Clipboard.setData(
+                                          ClipboardData(text: crashText),
+                                        ),
+                                      );
+                                    },
+                                    child: const Text('复制堆栈'),
+                                  ),
+                                  const SizedBox(width: 8),
+                                  FilledButton(
+                                    onPressed: () =>
+                                        _debugCrashNotifier.value = null,
+                                    child: const Text('关闭'),
+                                  ),
+                                ],
+                              ),
+                            ],
+                          ),
+                        ),
+                      ),
+                    ),
+                  ),
+                );
+              },
             ),
         ],
       ),

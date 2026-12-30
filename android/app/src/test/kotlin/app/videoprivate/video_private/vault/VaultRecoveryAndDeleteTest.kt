@@ -125,6 +125,13 @@ private class Phase1DMemoryDb : VaultSpaceDatabase {
         return items[itemId]?.takeIf { it.status == "COMMITTED" }
     }
 
+    override fun findCommittedBySha256AndSize(sha256Hex: String, plaintextSize: Long): VaultItemRecord? {
+        check(!closed)
+        return items.values.firstOrNull {
+            it.status == "COMMITTED" && it.sha256Hex == sha256Hex && it.plaintextSize == plaintextSize
+        }
+    }
+
     override fun upsertDeleteRequest(request: DeleteRequestRecord) {
         check(!closed)
         deleteRequests[request.requestId] = request

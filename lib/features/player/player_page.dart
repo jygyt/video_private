@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
@@ -9,13 +10,14 @@ import '../auth/vault_service.dart';
 import '../library/library.dart';
 import 'engine.dart';
 
-typedef EngineFactory = VideoEngine Function(
-  Engine type,
-  LocalVideo file,
-  Duration position,
-  bool play,
-  double speed,
-);
+typedef EngineFactory =
+    VideoEngine Function(
+      Engine type,
+      LocalVideo file,
+      Duration position,
+      bool play,
+      double speed,
+    );
 
 final engineFactory = Provider<EngineFactory>(
   (_) =>
@@ -24,6 +26,16 @@ final engineFactory = Provider<EngineFactory>(
         Engine.mpv => MpvEngine(file, position, play, speed),
       },
 );
+
+enum _ResizeMode {
+  fit('适应', 'fit'),
+  fill('铺满', 'fill'),
+  stretch('拉伸', 'stretch');
+
+  const _ResizeMode(this.label, this.wire);
+  final String label;
+  final String wire;
+}
 
 class PlayerPage extends ConsumerStatefulWidget {
   const PlayerPage({super.key, required this.file});
@@ -35,13 +47,28 @@ class PlayerPage extends ConsumerStatefulWidget {
 
 class _PlayerPageState extends ConsumerState<PlayerPage>
     with WidgetsBindingObserver {
+  static const _deviceChannel = MethodChannel('vp/device');
+
   late final Library _library;
   late final VaultService _vaultService;
   late VideoEngine _engine;
-  bool _switching = false, _visible = true, _automatic = true, _active = true;
+  bool _switching = false;
+  bool _visible = true;
+  bool _automatic = true;
+  bool _active = true;
   bool _wasUnlockedOnDispose = true;
+  bool _screenLocked = false;
+  bool _landscape = false;
+  _ResizeMode _resizeMode = _ResizeMode.fit;
+  double? _preBoostSpeed;
   Timer? _hide;
   double? _drag;
+  double? _dragOrigin;
+  String? _hudText;
+  Timer? _hudTimer;
+  double _brightness = 0.5;
+  double _volume = 0.5;
+  bool _verticalIsLeft = false;
 
   @override
   void initState() {
@@ -49,6 +76,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     WidgetsBinding.instance.addObserver(this);
     _library = ref.read(libraryProvider.notifier);
     _vaultService = ref.read(vaultServiceProvider);
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
     _start(
       EngineRouter.initial(widget.file),
       _library.resume(widget.file),
@@ -60,6 +88,9 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _start(Engine type, Duration position, bool play, double speed) {
     _engine = ref.read(engineFactory)(type, widget.file, position, play, speed);
     _engine.addListener(_changed);
+    if (_resizeMode != _ResizeMode.fit) {
+      unawaited(_engine.send('resize', _resizeMode.wire));
+    }
     _armHide();
   }
 
@@ -75,6 +106,16 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
         setState(() => _visible = false);
       }
     });
+  }
+
+  void _showHud(String text, {bool autoClear = true}) {
+    _hudTimer?.cancel();
+    setState(() => _hudText = text);
+    if (autoClear) {
+      _hudTimer = Timer(const Duration(milliseconds: 900), () {
+        if (mounted) setState(() => _hudText = null);
+      });
+    }
   }
 
   void _changed() {
@@ -125,6 +166,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
     _hide?.cancel();
+    _hudTimer?.cancel();
+    unawaited(
+      _deviceChannel.invokeMethod<void>('setBrightness', -1.0).catchError((_) {}),
+    );
+    unawaited(SystemChrome.setPreferredOrientations(const []));
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
     final file = widget.file;
     final engine = _engine;
     engine.removeListener(_changed);
@@ -144,6 +191,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _toggle() {
+    if (_screenLocked) return;
     _armHide();
     _engine.send(_engine.playing ? 'pause' : 'play');
   }
@@ -151,6 +199,124 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   void _seek(int ms) {
     _armHide();
     _engine.send('seek', ms.clamp(0, _engine.duration.inMilliseconds));
+  }
+
+  void _toggleOrientation() {
+    setState(() => _landscape = !_landscape);
+    if (_landscape) {
+      unawaited(
+        SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.landscapeLeft,
+          DeviceOrientation.landscapeRight,
+        ]),
+      );
+    } else {
+      unawaited(
+        SystemChrome.setPreferredOrientations(const [
+          DeviceOrientation.portraitUp,
+        ]),
+      );
+    }
+    _armHide();
+  }
+
+  void _onLongPressStart(LongPressStartDetails _) {
+    if (_screenLocked || _switching || _engine.failure != null) return;
+    _preBoostSpeed = _engine.speed;
+    unawaited(_engine.send('speed', 2.0));
+    _showHud('2.0× 倍速播放中', autoClear: false);
+  }
+
+  void _onLongPressEnd(LongPressEndDetails _) {
+    final prev = _preBoostSpeed;
+    if (prev == null) return;
+    _preBoostSpeed = null;
+    unawaited(_engine.send('speed', prev));
+    if (mounted) setState(() => _hudText = null);
+  }
+
+  void _onHorizontalDragStart(DragStartDetails _) {
+    if (_screenLocked || _switching || !_engine.seekable) return;
+    final total = _engine.duration.inMilliseconds;
+    if (total <= 0) return;
+    _hide?.cancel();
+    final cur = _engine.position.inMilliseconds.toDouble();
+    setState(() {
+      _dragOrigin = cur;
+      _drag = cur;
+    });
+  }
+
+  void _onHorizontalDragUpdate(DragUpdateDetails details) {
+    final cur = _drag;
+    final origin = _dragOrigin;
+    final total = _engine.duration.inMilliseconds.toDouble();
+    if (cur == null || origin == null || total <= 0) return;
+    final width = MediaQuery.sizeOf(context).width.clamp(240.0, 1400.0);
+    // Full screen width sweep = up to 90 seconds (or full duration if shorter).
+    final spanMs = total < 90000 ? total : 90000.0;
+    final next = (cur + (details.delta.dx / width) * spanMs).clamp(0.0, total);
+    final deltaSec = ((next - origin) / 1000.0).round();
+    final sign = deltaSec >= 0 ? '+' : '';
+    setState(() {
+      _drag = next;
+      _hudText =
+          '${clock(Duration(milliseconds: next.round()))} / ${clock(_engine.duration)} ($sign${deltaSec}s)';
+    });
+  }
+
+  void _onHorizontalDragEnd(DragEndDetails _) {
+    final target = _drag;
+    if (target == null) return;
+    _seek(target.round());
+    setState(() {
+      _drag = null;
+      _dragOrigin = null;
+      _hudText = null;
+    });
+  }
+
+  Future<void> _onVerticalDragStart(DragStartDetails details) async {
+    if (_screenLocked || _switching) return;
+    final width = MediaQuery.sizeOf(context).width;
+    _verticalIsLeft = details.localPosition.dx < width / 2;
+    try {
+      final current = await _deviceChannel.invokeMethod<double>(
+        _verticalIsLeft ? 'getBrightness' : 'getVolume',
+      );
+      if (current != null && mounted) {
+        if (_verticalIsLeft) {
+          _brightness = current;
+        } else {
+          _volume = current;
+        }
+      }
+    } catch (_) {
+      // Ignore on test hosts without native channel.
+    }
+  }
+
+  void _onVerticalDragUpdate(DragUpdateDetails details) {
+    if (_screenLocked || _switching) return;
+    final height = MediaQuery.sizeOf(context).height.clamp(240.0, 1400.0);
+    final delta = -details.delta.dy / (height * 0.65);
+    if (_verticalIsLeft) {
+      _brightness = (_brightness + delta).clamp(0.02, 1.0);
+      unawaited(
+        _deviceChannel
+            .invokeMethod<void>('setBrightness', _brightness)
+            .catchError((_) {}),
+      );
+      _showHud('亮度 ${(_brightness * 100).round()}%');
+    } else {
+      _volume = (_volume + delta).clamp(0.0, 1.0);
+      unawaited(
+        _deviceChannel
+            .invokeMethod<void>('setVolume', _volume)
+            .catchError((_) {}),
+      );
+      _showHud('音量 ${(_volume * 100).round()}%');
+    }
   }
 
   Future<void> _options() async {
@@ -190,11 +356,24 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                 style: TextStyle(fontSize: 12, color: Colors.white60),
               ),
               const SizedBox(height: 18),
+              const Text('画面比例'),
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final mode in _ResizeMode.values)
+                    ChoiceChip(
+                      label: Text(mode.label),
+                      selected: _resizeMode == mode,
+                      onSelected: (_) => Navigator.pop(ctx, mode),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
               const Text('播放速度'),
               Wrap(
                 spacing: 6,
                 children: [
-                  for (final rate in <double>[0.5, 1, 1.25, 1.5, 2])
+                  for (final rate in <double>[0.5, 0.75, 1, 1.25, 1.5, 2, 3])
                     ChoiceChip(
                       label: Text('$rate×'),
                       selected: rate == engine.speed,
@@ -238,6 +417,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     );
     if (!mounted || engine != _engine || _switching) return;
     if (choice is Engine && choice != engine.type) await _switch(choice);
+    if (choice is _ResizeMode) {
+      setState(() => _resizeMode = choice);
+      await engine.send('resize', choice.wire);
+    }
     if (choice is double) await engine.send('speed', choice);
     if (choice is String) await engine.send('track', choice);
     if (mounted) _armHide();
@@ -266,13 +449,44 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
           if (!_switching)
             KeyedSubtree(key: ObjectKey(engine), child: engine.surface()),
           GestureDetector(
+            key: const Key('player_gesture_layer'),
             behavior: HitTestBehavior.opaque,
             onTap: () {
               setState(() => _visible = !_visible);
               _armHide();
             },
-            onDoubleTap: _switching ? null : _toggle,
+            onDoubleTap: (_switching || _screenLocked) ? null : _toggle,
+            onLongPressStart: _onLongPressStart,
+            onLongPressEnd: _onLongPressEnd,
+            onHorizontalDragStart: _onHorizontalDragStart,
+            onHorizontalDragUpdate: _onHorizontalDragUpdate,
+            onHorizontalDragEnd: _onHorizontalDragEnd,
+            onVerticalDragStart: _onVerticalDragStart,
+            onVerticalDragUpdate: _onVerticalDragUpdate,
           ),
+          if (_hudText != null)
+            IgnorePointer(
+              child: Center(
+                child: Container(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 18,
+                    vertical: 10,
+                  ),
+                  decoration: BoxDecoration(
+                    color: Colors.black87,
+                    borderRadius: BorderRadius.circular(24),
+                  ),
+                  child: Text(
+                    _hudText!,
+                    style: const TextStyle(
+                      fontSize: 15,
+                      fontWeight: FontWeight.w600,
+                      color: Colors.white,
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (_switching || engine.loading)
             const Center(child: CircularProgressIndicator()),
           if (!_switching && engine.failure != null)
@@ -300,7 +514,27 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                 ),
               ),
             ),
-          if (_visible && !_switching && engine.failure == null) ...[
+          if (_visible && _screenLocked && !_switching && engine.failure == null)
+            SafeArea(
+              child: Align(
+                alignment: Alignment.centerLeft,
+                child: Padding(
+                  padding: const EdgeInsets.only(left: 20),
+                  child: IconButton.filled(
+                    tooltip: '解除锁屏',
+                    icon: const Icon(Icons.lock_open_rounded),
+                    onPressed: () {
+                      setState(() {
+                        _screenLocked = false;
+                        _visible = true;
+                      });
+                      _armHide();
+                    },
+                  ),
+                ),
+              ),
+            ),
+          if (_visible && !_screenLocked && !_switching && engine.failure == null) ...[
             const IgnorePointer(
               child: DecoratedBox(
                 decoration: BoxDecoration(
@@ -336,6 +570,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                         Text(
                           engine.type.label,
                           style: const TextStyle(color: Colors.white70),
+                        ),
+                        IconButton(
+                          tooltip: '锁屏防误触',
+                          onPressed: () => setState(() {
+                            _screenLocked = true;
+                            _visible = true;
+                          }),
+                          icon: const Icon(Icons.lock_outline_rounded),
+                        ),
+                        IconButton(
+                          tooltip: '横竖屏切换',
+                          onPressed: _toggleOrientation,
+                          icon: const Icon(Icons.screen_rotation_rounded),
                         ),
                         IconButton(
                           onPressed: _options,

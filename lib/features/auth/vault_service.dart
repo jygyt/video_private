@@ -304,8 +304,28 @@ class VaultExportResult {
       );
 }
 
+class ShareImportSummary {
+  const ShareImportSummary({
+    required this.imported,
+    required this.skipped,
+    required this.failed,
+  });
+
+  final int imported;
+  final int skipped;
+  final int failed;
+
+  factory ShareImportSummary.fromMap(Map<Object?, Object?> map) =>
+      ShareImportSummary(
+        imported: (map['imported'] as num?)?.toInt() ?? 0,
+        skipped: (map['skipped'] as num?)?.toInt() ?? 0,
+        failed: (map['failed'] as num?)?.toInt() ?? 0,
+      );
+}
+
 abstract class VaultService {
   void setOnNativeScreenLocked(void Function()? handler);
+  void setOnPendingShares(void Function(int count)? handler);
   Future<VaultSnapshot> status();
   Future<VaultSnapshot> setup({
     required String displayName,
@@ -350,22 +370,51 @@ abstract class VaultService {
   Future<List<VaultDeleteOutcome>> reconcilePendingDeleteRequests(
     String sessionId,
   );
+  Future<VaultSnapshot> configureDecoyPassword({
+    required String sessionId,
+    required String realPassword,
+    required String decoyPassword,
+  });
+  Future<VaultSnapshot> disableDecoySpace({
+    required String sessionId,
+    required String realPassword,
+  });
+  Future<int> pendingShareCount();
+  Future<void> dismissPendingShares();
+  Future<ShareImportSummary> importPendingShares(String sessionId);
   Future<String?> readDebugCrash();
 }
 
 class MethodChannelVaultService implements VaultService {
   static const _channel = MethodChannel('vp/vault');
   static const _events = MethodChannel('vp/vault_events');
+  void Function()? _onScreenLocked;
+  void Function(int count)? _onPendingShares;
 
-  @override
-  void setOnNativeScreenLocked(void Function()? handler) {
-    if (handler == null) {
+  void _ensureEventHandler() {
+    if (_onScreenLocked == null && _onPendingShares == null) {
       _events.setMethodCallHandler(null);
       return;
     }
     _events.setMethodCallHandler((call) async {
-      if (call.method == 'screen_locked') handler();
+      if (call.method == 'screen_locked') _onScreenLocked?.call();
+      if (call.method == 'pending_share') {
+        final count = (call.arguments as num?)?.toInt() ?? 0;
+        _onPendingShares?.call(count);
+      }
     });
+  }
+
+  @override
+  void setOnNativeScreenLocked(void Function()? handler) {
+    _onScreenLocked = handler;
+    _ensureEventHandler();
+  }
+
+  @override
+  void setOnPendingShares(void Function(int count)? handler) {
+    _onPendingShares = handler;
+    _ensureEventHandler();
   }
 
   Future<T> _call<T>(String method, [Object? args]) async {
@@ -551,6 +600,50 @@ class MethodChannelVaultService implements VaultService {
       for (final row in rows)
         if (row is Map<Object?, Object?>) VaultDeleteOutcome.fromMap(row),
     ];
+  }
+
+  @override
+  Future<VaultSnapshot> configureDecoyPassword({
+    required String sessionId,
+    required String realPassword,
+    required String decoyPassword,
+  }) async {
+    final map = await _call<Map<Object?, Object?>>('configureDecoyPassword', {
+      'sessionId': sessionId,
+      'realPassword': realPassword,
+      'decoyPassword': decoyPassword,
+    });
+    return VaultSnapshot.fromMap(map);
+  }
+
+  @override
+  Future<VaultSnapshot> disableDecoySpace({
+    required String sessionId,
+    required String realPassword,
+  }) async {
+    final map = await _call<Map<Object?, Object?>>('disableDecoySpace', {
+      'sessionId': sessionId,
+      'realPassword': realPassword,
+    });
+    return VaultSnapshot.fromMap(map);
+  }
+
+  @override
+  Future<int> pendingShareCount() async {
+    return (await _callNullable<int>('pendingShareCount')) ?? 0;
+  }
+
+  @override
+  Future<void> dismissPendingShares() async {
+    await _callNullable<void>('dismissPendingShares');
+  }
+
+  @override
+  Future<ShareImportSummary> importPendingShares(String sessionId) async {
+    final map = await _call<Map<Object?, Object?>>('importPendingShares', {
+      'sessionId': sessionId,
+    });
+    return ShareImportSummary.fromMap(map);
   }
 
   @override

@@ -175,11 +175,42 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     }
   }
 
+  Future<void> _importSharedVideos() async {
+    try {
+      final summary = await ref
+          .read(authProvider.notifier)
+          .importPendingShares();
+      if (!mounted || summary == null) return;
+      await ref.read(vaultProvider.notifier).refresh();
+      if (!mounted) return;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              '外部分享处理完成：已入库 ${summary.imported} 项'
+              '${summary.skipped > 0 ? ' · 跳过重复 ${summary.skipped} 项' : ''}'
+              '${summary.failed > 0 ? ' · 失败 ${summary.failed} 项' : ''}（仅复制，请在原应用清理原件）',
+            ),
+          ),
+        );
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('外部分享视频导入失败。')));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final files = ref.watch(libraryProvider);
     final library = ref.read(libraryProvider.notifier);
     final vault = ref.watch(vaultProvider);
+    final pendingShares = ref.watch(
+      authProvider.select((s) => s.pendingShareCount),
+    );
     final accent = Theme.of(context).colorScheme.primary;
     return Scaffold(
       body: SafeArea(
@@ -274,6 +305,40 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                             }
                           },
                         ),
+                        if (pendingShares > 0) ...[
+                          const SizedBox(height: 12),
+                          Container(
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: const Color(0xff182b2b),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: accent.withAlpha(90)),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.share_rounded, color: accent),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    '收到 $pendingShares 个外部分享视频（仅复制入库）',
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
+                                ),
+                                TextButton(
+                                  onPressed: () => ref
+                                      .read(authProvider.notifier)
+                                      .dismissPendingShares(),
+                                  child: const Text('忽略'),
+                                ),
+                                FilledButton(
+                                  key: const Key('import_shared_videos_btn'),
+                                  onPressed: _importSharedVideos,
+                                  child: const Text('导入'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                       ],
                     ),
                   ),

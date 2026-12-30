@@ -21,8 +21,10 @@ class FakeVaultService implements VaultService {
   VaultStoreStatus statusState;
   String displayName;
   String? password;
+  String? decoyPassword;
   int autoLockSeconds;
   String? _sessionId;
+  String? _activeRole;
   int _sessionCounter = 1;
   int lockCalls = 0;
   int importCalls = 0;
@@ -30,6 +32,9 @@ class FakeVaultService implements VaultService {
   int healthCheckCalls = 0;
   int deleteOriginalCalls = 0;
   int reconcileCalls = 0;
+  int pendingShares = 0;
+  int importSharesCalls = 0;
+  String? debugCrashText;
   VaultItem? nextImportedItem;
   VaultHealthReport nextHealthReport = const VaultHealthReport(
     healthyCount: 0,
@@ -45,10 +50,21 @@ class FakeVaultService implements VaultService {
   final Map<String, Uint8List> thumbnails = {};
   final List<String> revokedStreams = [];
   void Function()? _onScreenLocked;
+  void Function(int count)? _onPendingShares;
 
   @override
   void setOnNativeScreenLocked(void Function()? handler) {
     _onScreenLocked = handler;
+  }
+
+  @override
+  void setOnPendingShares(void Function(int count)? handler) {
+    _onPendingShares = handler;
+  }
+
+  void triggerPendingShares(int count) {
+    pendingShares = count;
+    _onPendingShares?.call(count);
   }
 
   void triggerNativeScreenLock() {
@@ -63,7 +79,7 @@ class FakeVaultService implements VaultService {
     autoLockSeconds: autoLockSeconds,
     locked: _sessionId == null,
     sessionId: _sessionId,
-    role: _sessionId == null ? null : 'real',
+    role: _sessionId == null ? null : (_activeRole ?? 'real'),
   );
 
   @override
@@ -92,12 +108,19 @@ class FakeVaultService implements VaultService {
     if (statusState == VaultStoreStatus.corrupted) {
       return VaultUnlockResponse(VaultUnlockResult.corrupted, _snapshot());
     }
-    if (password != this.password) {
-      _sessionId = null;
-      return VaultUnlockResponse(VaultUnlockResult.invalid, _snapshot());
+    if (password == this.password) {
+      _activeRole = 'real';
+      _sessionId = 'session-${++_sessionCounter}';
+      return VaultUnlockResponse(VaultUnlockResult.success, _snapshot());
     }
-    _sessionId = 'session-${++_sessionCounter}';
-    return VaultUnlockResponse(VaultUnlockResult.success, _snapshot());
+    if (decoyPassword != null && password == decoyPassword) {
+      _activeRole = 'decoy';
+      _sessionId = 'session-${++_sessionCounter}';
+      return VaultUnlockResponse(VaultUnlockResult.success, _snapshot());
+    }
+    _sessionId = null;
+    _activeRole = null;
+    return VaultUnlockResponse(VaultUnlockResult.invalid, _snapshot());
   }
 
   @override
@@ -271,7 +294,64 @@ class FakeVaultService implements VaultService {
   }
 
   @override
-  Future<String?> readDebugCrash() async => null;
+  Future<VaultSnapshot> configureDecoyPassword({
+    required String sessionId,
+    required String realPassword,
+    required String decoyPassword,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId || (_activeRole ?? 'real') != 'real') {
+      throw const VaultException('locked');
+    }
+    if (realPassword != password) {
+      throw const VaultException('invalid_password');
+    }
+    if (decoyPassword.isEmpty || decoyPassword == realPassword) {
+      throw const VaultException('invalid_argument');
+    }
+    this.decoyPassword = decoyPassword;
+    return _snapshot();
+  }
+
+  @override
+  Future<VaultSnapshot> disableDecoySpace({
+    required String sessionId,
+    required String realPassword,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId || (_activeRole ?? 'real') != 'real') {
+      throw const VaultException('locked');
+    }
+    if (realPassword != password) {
+      throw const VaultException('invalid_password');
+    }
+    decoyPassword = null;
+    return _snapshot();
+  }
+
+  @override
+  Future<int> pendingShareCount() async => pendingShares;
+
+  @override
+  Future<void> dismissPendingShares() async {
+    pendingShares = 0;
+  }
+
+  @override
+  Future<ShareImportSummary> importPendingShares(String sessionId) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    importSharesCalls++;
+    final count = pendingShares;
+    pendingShares = 0;
+    return ShareImportSummary(imported: count, skipped: 0, failed: 0);
+  }
+
+  @override
+  Future<String?> readDebugCrash() async {
+    final text = debugCrashText;
+    debugCrashText = null;
+    return text;
+  }
 }
 
 void main() {

@@ -86,6 +86,11 @@ data class ExportResult(
     )
 }
 
+data class ImportCheckResult(
+    val record: VaultItemRecord,
+    val duplicateSkipped: Boolean
+)
+
 class VaultSessionManager(
     private val noBackupRoot: File,
     private val slotStore: SlotConfigStore = SlotConfigStore(noBackupRoot),
@@ -217,6 +222,44 @@ class VaultSessionManager(
         status()
     }
 
+    fun configureDecoyPassword(
+        sessionId: String,
+        realPassword: CharArray,
+        decoyPassword: CharArray
+    ): VaultSnapshot {
+        return try {
+            synchronized(lock) {
+                val session = requireSessionLocked(sessionId)
+                if (session.role != SpaceRole.REAL) {
+                    throw SecurityException("Decoy management restricted to primary space")
+                }
+                slotStore.configureDecoyPassword(realPassword, decoyPassword)
+                status()
+            }
+        } finally {
+            VaultCrypto.wipe(realPassword)
+            VaultCrypto.wipe(decoyPassword)
+        }
+    }
+
+    fun disableDecoySpace(
+        sessionId: String,
+        realPassword: CharArray
+    ): VaultSnapshot {
+        return try {
+            synchronized(lock) {
+                val session = requireSessionLocked(sessionId)
+                if (session.role != SpaceRole.REAL) {
+                    throw SecurityException("Decoy management restricted to primary space")
+                }
+                slotStore.disableDecoySpace(realPassword)
+                status()
+            }
+        } finally {
+            VaultCrypto.wipe(realPassword)
+        }
+    }
+
     fun lock(): VaultSnapshot = synchronized(lock) {
         lockLocked()
         status()
@@ -255,7 +298,27 @@ class VaultSessionManager(
         subtitles: List<VprivSubtitleInput> = emptyList(),
         sourceUri: String? = null,
         cancelled: AtomicBoolean? = null
-    ): VaultItemRecord {
+    ): VaultItemRecord = importCopyOnlyChecked(
+        sessionId = sessionId,
+        videoStream = videoStream,
+        metadata = metadata,
+        thumbnailBytes = thumbnailBytes,
+        subtitles = subtitles,
+        sourceUri = sourceUri,
+        skipIfDuplicate = false,
+        cancelled = cancelled
+    ).record
+
+    fun importCopyOnlyChecked(
+        sessionId: String,
+        videoStream: InputStream,
+        metadata: VprivWriteMeta,
+        thumbnailBytes: ByteArray? = null,
+        subtitles: List<VprivSubtitleInput> = emptyList(),
+        sourceUri: String? = null,
+        skipIfDuplicate: Boolean = false,
+        cancelled: AtomicBoolean? = null
+    ): ImportCheckResult {
         val jobId = UUID.randomUUID().toString()
         val fileUuid = UUID.randomUUID().toString()
         val itemId = UUID.randomUUID().toString()
@@ -296,6 +359,30 @@ class VaultSessionManager(
 
             val verified = VprivVerifier.verifyFullReadback(tmpFile, vmkCopy, writeResult, opCancel)
             if (opCancel.get()) throw VprivFormatException("Import cancelled")
+
+            if (skipIfDuplicate) {
+                val existing = synchronized(lock) {
+                    val session = requireSessionLocked(sessionId)
+                    session.database.findCommittedBySha256AndSize(
+                        verified.videoSha256Hex,
+                        verified.plaintextSize
+                    )
+                }
+                if (existing != null) {
+                    runCatching { tmpFile.delete() }
+                    synchronized(lock) {
+                        val session = requireSessionLocked(sessionId)
+                        session.database.upsertImportJob(
+                            jobId,
+                            existing.fileUuid,
+                            "COMPLETED",
+                            existing.sha256Hex,
+                            existing.plaintextSize
+                        )
+                    }
+                    return ImportCheckResult(existing, duplicateSkipped = true)
+                }
+            }
 
             synchronized(lock) {
                 val session = requireSessionLocked(sessionId)
@@ -348,7 +435,7 @@ class VaultSessionManager(
                     throw VprivFormatException("Post-commit length check failed")
                 }
             }
-            return record
+            return ImportCheckResult(record, duplicateSkipped = false)
         } catch (e: Exception) {
             runCatching { if (tmpFile.exists()) tmpFile.delete() }
             synchronized(lock) {

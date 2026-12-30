@@ -29,6 +29,19 @@ class SettingsPage extends ConsumerWidget {
     }
   }
 
+  Future<void> _showDecoySpaceDialog(BuildContext context) async {
+    final msg = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const _DecoySpaceDialog(),
+    );
+    if (msg != null && context.mounted) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(msg)));
+    }
+  }
+
   Future<void> _runHealthCheck(BuildContext context, WidgetRef ref) async {
     try {
       final report = await ref
@@ -135,6 +148,15 @@ class SettingsPage extends ConsumerWidget {
                     trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () => _showChangePasswordDialog(context),
                   ),
+                  if (auth.role == 'real')
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.theater_comedy_outlined),
+                      title: const Text('伪装空间管理'),
+                      subtitle: const Text('设置独立访客密码进入隔离空间，访客态不暴露任何线索'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () => _showDecoySpaceDialog(context),
+                    ),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.health_and_safety_outlined),
@@ -343,6 +365,160 @@ class _ChangePasswordDialogState extends ConsumerState<_ChangePasswordDialog> {
           key: const Key('change_password_submit'),
           onPressed: _submitting ? null : _submit,
           child: Text(_submitting ? '正在更新…' : '保存新密码'),
+        ),
+      ],
+    );
+  }
+}
+
+class _DecoySpaceDialog extends ConsumerStatefulWidget {
+  const _DecoySpaceDialog();
+
+  @override
+  ConsumerState<_DecoySpaceDialog> createState() => _DecoySpaceDialogState();
+}
+
+class _DecoySpaceDialogState extends ConsumerState<_DecoySpaceDialog> {
+  final _realCtrl = TextEditingController();
+  final _decoyCtrl = TextEditingController();
+  final _confirmCtrl = TextEditingController();
+  String? _error;
+  bool _submitting = false;
+
+  @override
+  void dispose() {
+    _realCtrl.dispose();
+    _decoyCtrl.dispose();
+    _confirmCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _saveDecoy() async {
+    if (_realCtrl.text.isEmpty) {
+      setState(() => _error = '请输入当前主登录密码。');
+      return;
+    }
+    if (_decoyCtrl.text.length < 4) {
+      setState(() => _error = '伪装密码至少 4 位。');
+      return;
+    }
+    if (_decoyCtrl.text != _confirmCtrl.text) {
+      setState(() => _error = '两次输入的伪装密码不一致。');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final failure = await ref
+        .read(authProvider.notifier)
+        .configureDecoyPassword(
+          realPassword: _realCtrl.text,
+          decoyPassword: _decoyCtrl.text,
+        );
+    if (!mounted) return;
+    if (failure == null) {
+      Navigator.pop(context, '伪装空间密码已启用，输入该密码将进入独立访客空间。');
+    } else {
+      setState(() {
+        _submitting = false;
+        _error = failure;
+      });
+    }
+  }
+
+  Future<void> _disableDecoy() async {
+    if (_realCtrl.text.isEmpty) {
+      setState(() => _error = '停用前请先输入主登录密码验证。');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final failure = await ref
+        .read(authProvider.notifier)
+        .disableDecoySpace(realPassword: _realCtrl.text);
+    if (!mounted) return;
+    if (failure == null) {
+      Navigator.pop(context, '已停用伪装空间密码。');
+    } else {
+      setState(() {
+        _submitting = false;
+        _error = failure;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('伪装空间管理'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              '用独立密码登录将挂载完全隔离的加密库与目录，界面与普通播放器一致，不显示任何伪装入口或真实空间数据。',
+              style: TextStyle(fontSize: 12, color: Colors.white70),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('decoy_real_password'),
+              controller: _realCtrl,
+              obscureText: true,
+              enabled: !_submitting,
+              decoration: const InputDecoration(
+                labelText: '当前主登录密码',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('decoy_new_password'),
+              controller: _decoyCtrl,
+              obscureText: true,
+              enabled: !_submitting,
+              decoration: const InputDecoration(
+                labelText: '伪装/访客密码（不可与主密码相同）',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('decoy_confirm_password'),
+              controller: _confirmCtrl,
+              obscureText: true,
+              enabled: !_submitting,
+              decoration: const InputDecoration(
+                labelText: '确认伪装密码',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                style: const TextStyle(color: Color(0xffff8a80), fontSize: 13),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : _disableDecoy,
+          child: const Text('停用伪装'),
+        ),
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('decoy_save_submit'),
+          onPressed: _submitting ? null : _saveDecoy,
+          child: Text(_submitting ? '正在保存…' : '保存伪装密码'),
         ),
       ],
     );
