@@ -26,7 +26,11 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     if (_picking) return;
     setState(() => _picking = true);
     try {
-      final files = await ref.read(storageProvider).pick(all: all);
+      final files = await ref
+          .read(authProvider.notifier)
+          .runWithSystemPicker(
+            () => ref.read(storageProvider).pick(all: all),
+          );
       if (!mounted || files.isEmpty) return;
       ref.read(libraryProvider.notifier).add(files);
       if (files.length == 1) context.push('/play', extra: files.single);

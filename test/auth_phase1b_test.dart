@@ -362,6 +362,46 @@ void main() {
     },
   );
 
+  test(
+    'system file picker suppresses immediate auto-lock while still veiling and honoring screen lock',
+    () async {
+      final fake = FakeVaultService(
+        statusState: VaultStoreStatus.ready,
+        displayName: '个人影院',
+        password: 'StrongPass#2026',
+        autoLockSeconds: 0,
+        startUnlocked: true,
+      );
+      final container = ProviderContainer(
+        overrides: [vaultServiceProvider.overrideWithValue(fake)],
+      );
+      addTearDown(container.dispose);
+
+      final auth = container.read(authProvider.notifier);
+      await auth.bootstrap();
+      expect(container.read(authProvider).isUnlocked, isTrue);
+
+      final result = await auth.runWithSystemPicker(() async {
+        await auth.onLifecycleChanged(AppLifecycleState.inactive);
+        await auth.onLifecycleChanged(AppLifecycleState.paused);
+        expect(container.read(authProvider).privacyVeil, isTrue);
+        expect(container.read(authProvider).isUnlocked, isTrue);
+        await auth.onLifecycleChanged(AppLifecycleState.resumed);
+        return 'picked';
+      });
+      expect(result, 'picked');
+      expect(container.read(authProvider).isUnlocked, isTrue);
+      expect(container.read(authProvider).privacyVeil, isFalse);
+
+      // System screen off during picker MUST still lock immediately.
+      await auth.runWithSystemPicker(() async {
+        fake.triggerNativeScreenLock();
+        await Future<void>.delayed(Duration.zero);
+      });
+      expect(container.read(authProvider).isUnlocked, isFalse);
+    },
+  );
+
   testWidgets(
     'Phase 1B settings: change password, update auto-lock grace, view licenses, and lock now',
     (tester) async {

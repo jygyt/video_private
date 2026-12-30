@@ -116,7 +116,11 @@ class VaultController extends Notifier<VaultState> {
     }
     state = state.copyWith(busyMessage: '正在流式加密并全量校验（仅复制，不删原片）…');
     try {
-      final item = await _service.importPickCopyOnly(sessionId: sid, all: all);
+      final item = await ref
+          .read(authProvider.notifier)
+          .runWithSystemPicker(
+            () => _service.importPickCopyOnly(sessionId: sid, all: all),
+          );
       if (!ref.mounted || ref.read(authProvider).sessionId != sid) return null;
       if (item != null) {
         final merged = [
@@ -176,10 +180,11 @@ class VaultController extends Notifier<VaultState> {
     }
     state = state.copyWith(busyMessage: '正在流式解密导出并回读校验…');
     try {
-      final result = await _service.exportPickDecrypted(
-        sessionId: sid,
-        itemId: item.id,
-      );
+      final result = await ref
+          .read(authProvider.notifier)
+          .runWithSystemPicker(
+            () => _service.exportPickDecrypted(sessionId: sid, itemId: item.id),
+          );
       if (!ref.mounted) return null;
       state = state.copyWith(clearBusy: true);
       return result;

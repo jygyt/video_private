@@ -70,6 +70,7 @@ final authProvider = NotifierProvider<AuthController, AuthState>(
 class AuthController extends Notifier<AuthState> {
   Duration? _backgroundedAt;
   bool _bootstrapped = false;
+  int _activeSystemPickers = 0;
 
   VaultService get _service => ref.read(vaultServiceProvider);
   MonotonicClock get _clock => ref.read(monotonicClockProvider);
@@ -255,24 +256,40 @@ class AuthController extends Notifier<AuthState> {
 
   void onNativeScreenLock() {
     if (!ref.mounted) return;
+    _activeSystemPickers = 0;
     unawaited(lockNow(keepVeil: false));
+  }
+
+  /// Temporarily suspends background auto-lock while an explicit user-triggered
+  /// system file picker (ACTION_OPEN_DOCUMENT / ACTION_CREATE_DOCUMENT) is open.
+  /// Privacy veil remains active and system screen-off still locks immediately.
+  Future<T> runWithSystemPicker<T>(Future<T> Function() action) async {
+    _activeSystemPickers++;
+    try {
+      return await action();
+    } finally {
+      if (_activeSystemPickers > 0) _activeSystemPickers--;
+    }
   }
 
   Future<void> onLifecycleChanged(AppLifecycleState lifecycle) async {
     if (!ref.mounted) return;
+    final inSystemPicker = _activeSystemPickers > 0;
     switch (lifecycle) {
       case AppLifecycleState.inactive:
         if (state.isUnlocked) {
-          _backgroundedAt ??= _clock();
+          if (!inSystemPicker) _backgroundedAt ??= _clock();
           state = state.copyWith(privacyVeil: true);
         }
       case AppLifecycleState.hidden:
       case AppLifecycleState.paused:
         if (state.isUnlocked) {
-          _backgroundedAt ??= _clock();
           state = state.copyWith(privacyVeil: true);
-          if (state.autoLockSeconds == 0) {
-            await lockNow(keepVeil: true);
+          if (!inSystemPicker) {
+            _backgroundedAt ??= _clock();
+            if (state.autoLockSeconds == 0) {
+              await lockNow(keepVeil: true);
+            }
           }
         }
       case AppLifecycleState.detached:
@@ -285,7 +302,9 @@ class AuthController extends Notifier<AuthState> {
           _backgroundedAt = null;
           final grace = Duration(seconds: state.autoLockSeconds);
           final expired =
-              awaySince != null && (_clock() - awaySince) >= grace;
+              !inSystemPicker &&
+              awaySince != null &&
+              (_clock() - awaySince) >= grace;
           if (expired) {
             await lockNow(keepVeil: false);
             return;

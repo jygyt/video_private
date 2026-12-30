@@ -29,7 +29,7 @@ class MainActivity : FlutterActivity() {
     private var pendingVaultImport: PendingImportRequest? = null
     private var pendingVaultExport: PendingExportRequest? = null
     private val worker = Executors.newSingleThreadExecutor()
-    private val vaultWorker = Executors.newSingleThreadExecutor()
+    private val vaultWorker = Executors.newFixedThreadPool(4)
     private lateinit var vaultManager: VaultSessionManager
     private var vaultEventsChannel: MethodChannel? = null
     private var screenReceiverRegistered = false
