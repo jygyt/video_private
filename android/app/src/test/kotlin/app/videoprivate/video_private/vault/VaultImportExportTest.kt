@@ -1,0 +1,244 @@
+package app.videoprivate.video_private.vault
+
+import org.bouncycastle.crypto.generators.Argon2BytesGenerator
+import org.bouncycastle.crypto.params.Argon2Parameters
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.IOException
+import java.io.InputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.nio.CharBuffer
+import java.nio.charset.StandardCharsets
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.random.Random
+
+private class ImportTestArgon2 : Argon2Kdf {
+    override fun deriveKey(
+        password: CharArray,
+        salt: ByteArray,
+        memoryKiB: Int,
+        iterations: Int,
+        parallelism: Int,
+        hashLength: Int
+    ): ByteArray {
+        val byteBuf = StandardCharsets.UTF_8.encode(CharBuffer.wrap(password))
+        val pwdBytes = ByteArray(byteBuf.remaining())
+        byteBuf.get(pwdBytes)
+        try {
+            val params = Argon2Parameters.Builder(Argon2Parameters.ARGON2_id)
+                .withVersion(Argon2Parameters.ARGON2_VERSION_13)
+                .withSalt(salt)
+                .withMemoryAsKB(1024)
+                .withIterations(1)
+                .withParallelism(parallelism)
+                .build()
+            val out = ByteArray(hashLength)
+            val gen = Argon2BytesGenerator()
+            gen.init(params)
+            gen.generateBytes(pwdBytes, out)
+            return out
+        } finally {
+            VaultCrypto.wipe(pwdBytes)
+        }
+    }
+}
+
+private class InMemoryVaultSpaceDb : VaultSpaceDatabase {
+    private val history = mutableMapOf<String, Long>()
+    private val items = linkedMapOf<String, VaultItemRecord>()
+    val jobs = linkedMapOf<String, String>()
+    var closed = false
+        private set
+
+    override fun savePlaybackHistory(keyHash: String, positionMs: Long, durationMs: Long) {
+        check(!closed)
+        history[keyHash] = positionMs
+    }
+
+    override fun getPlaybackHistory(keyHash: String): Long {
+        check(!closed)
+        return history[keyHash] ?: 0L
+    }
+
+    override fun clearPlaybackHistory() {
+        check(!closed)
+        history.clear()
+    }
+
+    override fun upsertImportJob(
+        jobId: String,
+        targetUuid: String,
+        state: String,
+        sha256Hex: String?,
+        expectedSize: Long?
+    ) {
+        check(!closed)
+        jobs[jobId] = state
+    }
+
+    override fun commitVaultItem(jobId: String, item: VaultItemRecord) {
+        check(!closed)
+        items[item.id] = item
+        jobs[jobId] = "COMMITTED"
+    }
+
+    override fun listVaultItems(): List<VaultItemRecord> {
+        check(!closed)
+        return items.values.toList().reversed()
+    }
+
+    override fun getVaultItem(itemId: String): VaultItemRecord? {
+        check(!closed)
+        return items[itemId]
+    }
+
+    override fun closeAndCheckpoint() {
+        closed = true
+    }
+}
+
+class VaultImportExportTest {
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun i01AndP02CopyOnlyImportPlayExportAndLockRevokesAllReadersAndProxy() {
+        val root = tempFolder.newFolder("vault_import_root")
+        val db = InMemoryVaultSpaceDb()
+        val manager = VaultSessionManager(
+            noBackupRoot = root,
+            slotStore = SlotConfigStore(root, ImportTestArgon2()),
+            dbOpener = { _, _ -> db },
+            delayHandler = {}
+        )
+        try {
+            val sid = manager.setup("私密空间", "StrongPass#1C".toCharArray()).sessionId!!
+            val video = Random(303).nextBytes(65536 * 2 + 512)
+            val thumb = Random(304).nextBytes(384)
+            val sub = "1\n00:00:01,000 --> 00:00:03,000\nExported Sub\n".toByteArray()
+
+            val imported = manager.importCopyOnly(
+                sessionId = sid,
+                videoStream = ByteArrayInputStream(video),
+                metadata = VprivWriteMeta("hdr_sample.mkv", "mkv", "video/x-matroska", 90_000L, 3840, 2160, "image/jpeg"),
+                thumbnailBytes = thumb,
+                subtitles = listOf(VprivSubtitleInput("zh.srt", "srt", "zh", sub))
+            )
+
+            // Stored strictly under internal noBackupRoot/spaces with random UUID filename (no original name!).
+            val items = manager.listVaultItems(sid)
+            assertEquals(1, items.size)
+            assertEquals(imported.id, items.single().id)
+            assertEquals("hdr_sample.mkv", items.single().displayName)
+            assertEquals(1, items.single().subtitleCount)
+            assertTrue(items.single().hasThumbnail)
+            assertArrayEquals(thumb, manager.readThumbnail(sid, imported.id))
+
+            val allFiles = root.walkTopDown().filter { it.isFile }.map { it.name }.toList()
+            assertFalse(allFiles.any { it.contains("hdr_sample") })
+            assertTrue(allFiles.any { it == "${imported.fileUuid}.vpriv" })
+            assertFalse(allFiles.any { it.endsWith(".tmp") })
+
+            // Byte-exact decrypted export with readback verification (I01, I04).
+            val exportedFile = File(tempFolder.root, "exported.mkv")
+            val exportResult = manager.exportDecrypted(
+                sessionId = sid,
+                itemId = imported.id,
+                outputSupplier = { exportedFile.outputStream() },
+                readbackInputSupplier = { exportedFile.inputStream() }
+            )
+            assertTrue(exportResult.readbackVerified)
+            assertEquals(video.size.toLong(), exportResult.exportedSize)
+            assertArrayEquals(video, exportedFile.readBytes())
+            // Export never deletes the vault item.
+            assertEquals(1, manager.listVaultItems(sid).size)
+
+            // Playback grant works for both direct VprivReader (Media3) and loopback proxy (MPV).
+            val grant = manager.createPlaybackGrant(sid, imported.id)
+            assertEquals("vpriv://$sid/${imported.id}", grant.media3Uri)
+            val directReader = manager.openDirectVprivReader(sid, imported.id)
+            val probeBuf = ByteArray(128)
+            assertEquals(128, directReader.readVideoRange(0, 128, probeBuf, 0))
+            assertArrayEquals(video.copyOfRange(0, 128), probeBuf)
+
+            val conn = (URL(grant.mpvUrl).openConnection() as HttpURLConnection).apply {
+                setRequestProperty("X-Stream-Token", grant.mpvToken)
+            }
+            assertEquals(200, conn.responseCode)
+            assertArrayEquals(video, conn.inputStream.use { it.readBytes() })
+            conn.disconnect()
+
+            // Locking immediately closes direct readers AND revokes proxy stream (P02, A01).
+            manager.lock()
+            var directFailed = false
+            try {
+                directReader.readVideoRange(0, 16, probeBuf, 0)
+            } catch (_: IOException) {
+                directFailed = true
+            }
+            assertTrue("Direct reader must fail after lock", directFailed)
+
+            val afterLockConn = (URL(grant.mpvUrl).openConnection() as HttpURLConnection).apply {
+                setRequestProperty("X-Stream-Token", grant.mpvToken)
+            }
+            assertEquals(403, afterLockConn.responseCode)
+            afterLockConn.disconnect()
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun i03CancelledImportCleansTempFileAndLeavesNoCommittedItem() {
+        val root = tempFolder.newFolder("vault_cancel_root")
+        val db = InMemoryVaultSpaceDb()
+        val manager = VaultSessionManager(
+            noBackupRoot = root,
+            slotStore = SlotConfigStore(root, ImportTestArgon2()),
+            dbOpener = { _, _ -> db },
+            delayHandler = {}
+        )
+        try {
+            val sid = manager.setup("私密空间", "StrongPass#Cancel".toCharArray()).sessionId!!
+            val cancelFlag = AtomicBoolean(false)
+            val slowStream = object : InputStream() {
+                private var remaining = 65536 * 3
+                override fun read(): Int = if (remaining-- > 0) 0x2A else -1
+                override fun read(b: ByteArray, off: Int, len: Int): Int {
+                    if (remaining <= 0) return -1
+                    if (remaining <= 65536 * 2) cancelFlag.set(true)
+                    val take = minOf(len, remaining)
+                    remaining -= take
+                    return take
+                }
+            }
+
+            var failed = false
+            try {
+                manager.importCopyOnly(
+                    sessionId = sid,
+                    videoStream = slowStream,
+                    metadata = VprivWriteMeta("big.mp4", "mp4", "video/mp4"),
+                    cancelled = cancelFlag
+                )
+            } catch (_: Exception) {
+                failed = true
+            }
+            assertTrue(failed)
+            assertTrue(manager.listVaultItems(sid).isEmpty())
+            val leftovers = root.walkTopDown().filter { it.isFile && (it.name.endsWith(".tmp") || it.name.endsWith(".vpriv")) }.toList()
+            assertTrue("No temp or partial vpriv files may remain", leftovers.isEmpty())
+        } finally {
+            manager.close()
+        }
+    }
+}

@@ -9,13 +9,17 @@ import android.view.View
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
+import app.videoprivate.video_private.vault.VaultSessionManager
+import app.videoprivate.video_private.vault.VprivAwareDataSourceFactory
 import io.flutter.plugin.common.BinaryMessenger
 import io.flutter.plugin.common.MethodChannel
 import io.flutter.plugin.common.StandardMessageCodec
@@ -23,23 +27,33 @@ import io.flutter.plugin.platform.PlatformView
 import io.flutter.plugin.platform.PlatformViewFactory
 
 @UnstableApi
-class MediaSurfaceFactory(private val messenger: BinaryMessenger) :
-    PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+class MediaSurfaceFactory(
+    private val messenger: BinaryMessenger,
+    private val vaultManager: VaultSessionManager
+) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView =
-        MediaSurface(context, messenger, viewId)
+        MediaSurface(context, messenger, viewId, vaultManager)
 }
 
 // PlayerView's default video output is a SurfaceView. Flutter draws the controls.
 @UnstableApi
-private class MediaSurface(context: Context, messenger: BinaryMessenger, id: Int) :
-    PlatformView, Player.Listener {
+private class MediaSurface(
+    context: Context,
+    messenger: BinaryMessenger,
+    id: Int,
+    vaultManager: VaultSessionManager
+) : PlatformView, Player.Listener {
     private val channel = MethodChannel(messenger, "vp/player/$id")
     private val handler = Handler(Looper.getMainLooper())
-    private val exo = ExoPlayer.Builder(context).build().apply {
-        setAudioAttributes(AudioAttributes.DEFAULT, true)
-        setHandleAudioBecomingNoisy(true)
-        addListener(this@MediaSurface)
-    }
+    private val exo = ExoPlayer.Builder(context)
+        .setMediaSourceFactory(
+            DefaultMediaSourceFactory(VprivAwareDataSourceFactory(context, vaultManager))
+        )
+        .build().apply {
+            setAudioAttributes(AudioAttributes.DEFAULT, true)
+            setHandleAudioBecomingNoisy(true)
+            addListener(this@MediaSurface)
+        }
     private val surface = PlayerView(context).apply {
         useController = false
         (videoSurfaceView as? SurfaceView)?.setSecure(true)
@@ -57,11 +71,33 @@ private class MediaSurface(context: Context, messenger: BinaryMessenger, id: Int
             when (call.method) {
                 "open" -> {
                     val uri = Uri.parse(call.argument<String>("uri"))
-                    if (uri.scheme != "content") {
+                    if (uri.scheme != "content" && uri.scheme != "vpriv") {
                         reply.error("source", null, null)
                         return@setMethodCallHandler
                     }
-                    exo.setMediaItem(MediaItem.fromUri(uri), call.argument<Number>("ms")!!.toLong())
+                    val builder = MediaItem.Builder().setUri(uri)
+                    val rawSubs = call.argument<List<Map<String, Any?>>>("subtitles")
+                    if (!rawSubs.isNullOrEmpty()) {
+                        val subConfigs = rawSubs.mapNotNull { row ->
+                            val subUriStr = row["uri"] as? String ?: return@mapNotNull null
+                            val subUri = Uri.parse(subUriStr)
+                            if (subUri.scheme != "vpriv-sub") return@mapNotNull null
+                            val format = (row["format"] as? String)?.lowercase()
+                            val mime = when (format) {
+                                "srt" -> MimeTypes.APPLICATION_SUBRIP
+                                "vtt" -> MimeTypes.TEXT_VTT
+                                "ass", "ssa" -> MimeTypes.TEXT_SSA
+                                else -> MimeTypes.APPLICATION_SUBRIP
+                            }
+                            MediaItem.SubtitleConfiguration.Builder(subUri)
+                                .setMimeType(mime)
+                                .setLabel(row["name"] as? String)
+                                .setLanguage(row["language"] as? String)
+                                .build()
+                        }
+                        builder.setSubtitleConfigurations(subConfigs)
+                    }
+                    exo.setMediaItem(builder.build(), call.argument<Number>("ms")!!.toLong())
                     exo.setPlaybackSpeed(call.argument<Number>("speed")!!.toFloat())
                     exo.playWhenReady = call.argument<Boolean>("play") == true
                     exo.prepare()

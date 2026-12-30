@@ -73,6 +73,30 @@ private class FakeSpaceDatabase(
         history.clear()
     }
 
+    override fun upsertImportJob(
+        jobId: String,
+        targetUuid: String,
+        state: String,
+        sha256Hex: String?,
+        expectedSize: Long?
+    ) {
+        check(!closedAndCheckpointed) { "Database already closed" }
+    }
+
+    override fun commitVaultItem(jobId: String, item: VaultItemRecord) {
+        check(!closedAndCheckpointed) { "Database already closed" }
+    }
+
+    override fun listVaultItems(): List<VaultItemRecord> {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return emptyList()
+    }
+
+    override fun getVaultItem(itemId: String): VaultItemRecord? {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return null
+    }
+
     override fun closeAndCheckpoint() {
         closedAndCheckpointed = true
     }

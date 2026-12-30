@@ -5,27 +5,45 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.WindowManager
 import app.videoprivate.video_private.vault.InvalidCurrentPasswordException
 import app.videoprivate.video_private.vault.UnlockOutcomeKind
 import app.videoprivate.video_private.vault.VaultSessionManager
+import app.videoprivate.video_private.vault.VprivWriteMeta
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executors
 
 class MainActivity : FlutterActivity() {
-    private var pending: MethodChannel.Result? = null
+    private var pendingPick: MethodChannel.Result? = null
+    private var pendingVaultImport: PendingImportRequest? = null
+    private var pendingVaultExport: PendingExportRequest? = null
     private val worker = Executors.newSingleThreadExecutor()
     private val vaultWorker = Executors.newSingleThreadExecutor()
     private lateinit var vaultManager: VaultSessionManager
     private var vaultEventsChannel: MethodChannel? = null
     private var screenReceiverRegistered = false
+
+    private data class PendingImportRequest(
+        val sessionId: String,
+        val reply: MethodChannel.Result
+    )
+
+    private data class PendingExportRequest(
+        val sessionId: String,
+        val itemId: String,
+        val reply: MethodChannel.Result
+    )
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -57,7 +75,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         flutterEngine.platformViewsController.registry.registerViewFactory(
-            "vp/surface", MediaSurfaceFactory(messenger)
+            "vp/surface", MediaSurfaceFactory(messenger, vaultManager)
         )
         vaultEventsChannel = MethodChannel(messenger, "vp/vault_events")
         MethodChannel(messenger, "vp/vault").setMethodCallHandler { call, result ->
@@ -66,9 +84,9 @@ class MainActivity : FlutterActivity() {
         MethodChannel(messenger, "vp/files").setMethodCallHandler { call, result ->
             when {
                 call.method != "pick" -> result.notImplemented()
-                pending != null -> result.error("busy", null, null)
+                pendingPick != null -> result.error("busy", null, null)
                 else -> {
-                    pending = result
+                    pendingPick = result
                     val request = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = if (call.argument<Boolean>("all") == true) "*/*" else "video/*"
@@ -79,7 +97,7 @@ class MainActivity : FlutterActivity() {
                     try {
                         startActivityForResult(request, OPEN_VIDEO)
                     } catch (_: Exception) {
-                        pending = null
+                        pendingPick = null
                         result.error("unavailable", null, null)
                     }
                 }
@@ -88,6 +106,70 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun handleVaultCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "importPickCopyOnly" -> {
+                val sessionId = call.argument<String>("sessionId") ?: ""
+                val all = call.argument<Boolean>("all") == true
+                if (!vaultManager.isSessionValid(sessionId)) {
+                    result.error("locked", null, null)
+                    return
+                }
+                if (pendingVaultImport != null) {
+                    result.error("busy", null, null)
+                    return
+                }
+                pendingVaultImport = PendingImportRequest(sessionId, result)
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = if (all) "*/*" else "video/*"
+                    putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                try {
+                    startActivityForResult(intent, IMPORT_VAULT_VIDEO)
+                } catch (_: Exception) {
+                    pendingVaultImport = null
+                    result.error("unavailable", null, null)
+                }
+                return
+            }
+            "exportPickDecrypted" -> {
+                val sessionId = call.argument<String>("sessionId") ?: ""
+                val itemId = call.argument<String>("itemId") ?: ""
+                if (pendingVaultExport != null) {
+                    result.error("busy", null, null)
+                    return
+                }
+                vaultWorker.execute {
+                    try {
+                        val item = vaultManager.getVaultItem(sessionId, itemId)
+                        val safeName = VaultSessionManager.sanitizeExportFileName(item.displayName, item.ext)
+                        val mime = item.mime.ifBlank { "application/octet-stream" }
+                        runOnUiThread {
+                            pendingVaultExport = PendingExportRequest(sessionId, itemId, result)
+                            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                                addCategory(Intent.CATEGORY_OPENABLE)
+                                type = mime
+                                putExtra(Intent.EXTRA_TITLE, safeName)
+                                putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+                            }
+                            try {
+                                startActivityForResult(intent, EXPORT_VAULT_VIDEO)
+                            } catch (_: Exception) {
+                                pendingVaultExport = null
+                                result.error("unavailable", null, null)
+                            }
+                        }
+                    } catch (_: SecurityException) {
+                        runOnUiThread { result.error("locked", null, null) }
+                    } catch (_: Exception) {
+                        runOnUiThread { result.error("vault_error", null, null) }
+                    }
+                }
+                return
+            }
+        }
+
         vaultWorker.execute {
             try {
                 when (call.method) {
@@ -137,6 +219,28 @@ class MainActivity : FlutterActivity() {
                         val valid = vaultManager.isSessionValid(sessionId)
                         runOnUiThread { result.success(valid) }
                     }
+                    "listItems" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val rows = vaultManager.listVaultItems(sessionId).map { it.toMap() }
+                        runOnUiThread { result.success(rows) }
+                    }
+                    "readThumbnail" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val itemId = call.argument<String>("itemId") ?: ""
+                        val bytes = vaultManager.readThumbnail(sessionId, itemId)
+                        runOnUiThread { result.success(bytes) }
+                    }
+                    "createPlaybackGrant" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val itemId = call.argument<String>("itemId") ?: ""
+                        val grant = vaultManager.createPlaybackGrant(sessionId, itemId).toMap()
+                        runOnUiThread { result.success(grant) }
+                    }
+                    "closePlaybackGrant" -> {
+                        val streamId = call.argument<String>("streamId") ?: ""
+                        vaultManager.closePlaybackGrant(streamId)
+                        runOnUiThread { result.success(null) }
+                    }
                     "saveHistory" -> {
                         val sessionId = call.argument<String>("sessionId") ?: ""
                         val keyHash = call.argument<String>("keyHash") ?: ""
@@ -174,11 +278,16 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("FlutterActivity forwards legacy activity results")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        if (requestCode != OPEN_VIDEO) {
-            super.onActivityResult(requestCode, resultCode, data)
-            return
+        when (requestCode) {
+            OPEN_VIDEO -> handleOrdinaryPickResult(resultCode, data)
+            IMPORT_VAULT_VIDEO -> handleVaultImportResult(resultCode, data)
+            EXPORT_VAULT_VIDEO -> handleVaultExportResult(resultCode, data)
+            else -> super.onActivityResult(requestCode, resultCode, data)
         }
-        val reply = pending ?: return
+    }
+
+    private fun handleOrdinaryPickResult(resultCode: Int, data: Intent?) {
+        val reply = pendingPick ?: return
         val uris = linkedSetOf<Uri>()
         if (resultCode == Activity.RESULT_OK) {
             data?.data?.let { uris.add(it) }
@@ -201,23 +310,164 @@ class MainActivity : FlutterActivity() {
                 }.getOrNull()
             }
             runOnUiThread {
-                if (pending !== reply) return@runOnUiThread
-                pending = null
+                if (pendingPick !== reply) return@runOnUiThread
+                pendingPick = null
                 if (uris.isNotEmpty() && items.isEmpty()) reply.error("unreadable", null, null)
                 else reply.success(items)
             }
         }
     }
 
+    private fun handleVaultImportResult(resultCode: Int, data: Intent?) {
+        val req = pendingVaultImport ?: return
+        pendingVaultImport = null
+        val uri = if (resultCode == Activity.RESULT_OK) data?.data else null
+        if (uri == null || uri.scheme != "content") {
+            req.reply.success(null)
+            return
+        }
+        vaultWorker.execute {
+            try {
+                val (displayName, mime) = queryDisplayNameAndMime(uri)
+                val ext = displayName.substringAfterLast('.', "").lowercase()
+                val probe = extractInMemoryVideoProbe(uri)
+                val stream = contentResolver.openInputStream(uri)
+                    ?: throw IllegalStateException("Cannot open selected video stream")
+                val imported = stream.use { input ->
+                    vaultManager.importCopyOnly(
+                        sessionId = req.sessionId,
+                        videoStream = input,
+                        metadata = VprivWriteMeta(
+                            originalName = displayName,
+                            ext = ext,
+                            mime = mime,
+                            durationMs = probe.durationMs,
+                            width = probe.width,
+                            height = probe.height,
+                            thumbnailMime = if (probe.thumbnailJpeg != null) "image/jpeg" else null
+                        ),
+                        thumbnailBytes = probe.thumbnailJpeg
+                    )
+                }
+                val map = imported.toMap()
+                runOnUiThread { req.reply.success(map) }
+            } catch (_: SecurityException) {
+                runOnUiThread { req.reply.error("locked", null, null) }
+            } catch (_: Exception) {
+                runOnUiThread { req.reply.error("import_failed", null, null) }
+            }
+        }
+    }
+
+    private fun handleVaultExportResult(resultCode: Int, data: Intent?) {
+        val req = pendingVaultExport ?: return
+        pendingVaultExport = null
+        val targetUri = if (resultCode == Activity.RESULT_OK) data?.data else null
+        if (targetUri == null || targetUri.scheme != "content") {
+            req.reply.success(null)
+            return
+        }
+        vaultWorker.execute {
+            try {
+                val res = vaultManager.exportDecrypted(
+                    sessionId = req.sessionId,
+                    itemId = req.itemId,
+                    outputSupplier = {
+                        contentResolver.openOutputStream(targetUri, "w")
+                            ?: throw IllegalStateException("Cannot open export target")
+                    },
+                    readbackInputSupplier = {
+                        runCatching { contentResolver.openInputStream(targetUri) }.getOrNull()
+                    }
+                )
+                val map = res.toMap()
+                runOnUiThread { req.reply.success(map) }
+            } catch (e: SecurityException) {
+                runCatching { DocumentsContract.deleteDocument(contentResolver, targetUri) }
+                runOnUiThread { req.reply.error("locked", null, null) }
+            } catch (_: Exception) {
+                runCatching { DocumentsContract.deleteDocument(contentResolver, targetUri) }
+                runOnUiThread { req.reply.error("export_failed", null, null) }
+            }
+        }
+    }
+
+    private fun queryDisplayNameAndMime(uri: Uri): Pair<String, String> {
+        var name = "私密视频.mp4"
+        runCatching {
+            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst() && !c.isNull(0)) {
+                    name = c.getString(0) ?: name
+                }
+            }
+        }
+        val mime = contentResolver.getType(uri) ?: "application/octet-stream"
+        return name to mime
+    }
+
+    private data class InMemoryVideoProbe(
+        val durationMs: Long,
+        val width: Int,
+        val height: Int,
+        val thumbnailJpeg: ByteArray?
+    )
+
+    private fun extractInMemoryVideoProbe(uri: Uri): InMemoryVideoProbe {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(this, uri)
+            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val bitmap = retriever.getFrameAtTime(
+                if (duration > 2000L) 1_000_000L else 0L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            )
+            val jpeg = bitmap?.let { bmp ->
+                try {
+                    val maxDim = 480
+                    val scaled = if (bmp.width > maxDim || bmp.height > maxDim) {
+                        val scale = maxDim.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
+                        Bitmap.createScaledBitmap(
+                            bmp,
+                            (bmp.width * scale).toInt().coerceAtLeast(1),
+                            (bmp.height * scale).toInt().coerceAtLeast(1),
+                            true
+                        )
+                    } else {
+                        bmp
+                    }
+                    try {
+                        ByteArrayOutputStream().use { out ->
+                            scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                            out.toByteArray()
+                        }
+                    } finally {
+                        if (scaled !== bmp) scaled.recycle()
+                    }
+                } finally {
+                    bmp.recycle()
+                }
+            }
+            InMemoryVideoProbe(duration, width, height, jpeg)
+        } catch (_: Exception) {
+            InMemoryVideoProbe(0L, 0, 0, null)
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
     override fun onDestroy() {
-        pending = null
+        pendingPick = null
+        pendingVaultImport = null
+        pendingVaultExport = null
         vaultEventsChannel = null
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
             screenReceiverRegistered = false
         }
         if (::vaultManager.isInitialized) {
-            runCatching { vaultManager.lock() }
+            runCatching { vaultManager.close() }
         }
         worker.shutdownNow()
         vaultWorker.shutdownNow()
@@ -226,5 +476,7 @@ class MainActivity : FlutterActivity() {
 
     companion object {
         private const val OPEN_VIDEO = 5018
+        private const val IMPORT_VAULT_VIDEO = 5019
+        private const val EXPORT_VAULT_VIDEO = 5020
     }
 }

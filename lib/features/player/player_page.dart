@@ -5,6 +5,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../auth/auth_controller.dart';
+import '../auth/vault_service.dart';
 import '../library/library.dart';
 import 'engine.dart';
 
@@ -35,6 +36,7 @@ class PlayerPage extends ConsumerStatefulWidget {
 class _PlayerPageState extends ConsumerState<PlayerPage>
     with WidgetsBindingObserver {
   late final Library _library;
+  late final VaultService _vaultService;
   late VideoEngine _engine;
   bool _switching = false, _visible = true, _automatic = true, _active = true;
   bool _wasUnlockedOnDispose = true;
@@ -46,6 +48,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _library = ref.read(libraryProvider.notifier);
+    _vaultService = ref.read(vaultServiceProvider);
     _start(
       EngineRouter.initial(widget.file),
       _library.resume(widget.file),
@@ -126,6 +129,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final engine = _engine;
     engine.removeListener(_changed);
     unawaited(engine.close());
+    final streamId = file.streamId;
+    if (streamId != null) {
+      unawaited(_vaultService.closePlaybackGrant(streamId));
+    }
     // Publish progress outside the route's teardown frame only if session stays unlocked.
     final library = _library;
     if (_wasUnlockedOnDispose) {

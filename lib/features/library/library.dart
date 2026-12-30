@@ -1,11 +1,32 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
+import '../auth/vault_service.dart';
+
 class LocalVideo {
-  const LocalVideo(this.uri, this.name, this.size);
+  const LocalVideo(
+    this.uri,
+    this.name,
+    this.size, {
+    this.isPrivate = false,
+    this.vaultItemId,
+    this.streamId,
+    this.mpvUrl,
+    this.mpvToken,
+    this.media3Subtitles = const [],
+    this.mpvSubtitles = const [],
+  });
+
   final String uri;
   final String name;
   final int? size;
+  final bool isPrivate;
+  final String? vaultItemId;
+  final String? streamId;
+  final String? mpvUrl;
+  final String? mpvToken;
+  final List<VaultSubtitleRef> media3Subtitles;
+  final List<VaultSubtitleRef> mpvSubtitles;
 
   String get extension =>
       name.contains('.') ? name.split('.').last.toLowerCase() : '';

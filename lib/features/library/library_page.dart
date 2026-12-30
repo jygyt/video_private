@@ -6,7 +6,11 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../auth/auth_controller.dart';
+import '../auth/vault_service.dart';
+import '../vault/vault_controller.dart';
 import 'library.dart';
+
+enum _HomeTab { local, vault }
 
 class LibraryPage extends ConsumerStatefulWidget {
   const LibraryPage({super.key});
@@ -16,6 +20,7 @@ class LibraryPage extends ConsumerStatefulWidget {
 
 class _LibraryPageState extends ConsumerState<LibraryPage> {
   bool _picking = false;
+  _HomeTab _tab = _HomeTab.local;
 
   Future<void> _pick({bool all = false}) async {
     if (_picking) return;
@@ -27,11 +32,88 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       if (files.length == 1) context.push('/play', extra: files.single);
     } on PlatformException {
       if (mounted) {
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('无法读取所选文件，请重新选择本机视频。')));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('无法读取所选文件，请重新选择本机视频。')),
+        );
       }
     } finally {
       if (mounted) setState(() => _picking = false);
+    }
+  }
+
+  Future<void> _importToVault({bool all = false}) async {
+    try {
+      final item = await ref
+          .read(vaultProvider.notifier)
+          .importCopyOnly(all: all);
+      if (!mounted || item == null) return;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          const SnackBar(content: Text('已完成加密复制入库与全量校验（原片已保留）。')),
+        );
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('加密导入失败，原片未被修改。')),
+        );
+      }
+    }
+  }
+
+  Future<void> _playVaultItem(VaultItem item) async {
+    try {
+      final video = await ref
+          .read(vaultProvider.notifier)
+          .openPrivatePlayback(item);
+      if (!mounted || video == null) return;
+      context.push('/play', extra: video);
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('无法打开私密视频，请重新解锁后重试。')),
+        );
+      }
+    }
+  }
+
+  Future<void> _exportVaultItem(VaultItem item) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('解密导出视频'),
+        content: Text(
+          '将把「${item.name}」以明文形式导出到你接下来选择的目标位置。导出后文件不再受本应用私密沙盒保护，库内密文仍会保留。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('confirm_export_submit'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('选择导出位置'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final res = await ref.read(vaultProvider.notifier).exportDecrypted(item);
+      if (!mounted || res == null) return;
+      final msg = res.readbackVerified
+          ? '解密导出完成，回读 SHA-256 校验一致。'
+          : '解密导出完成（目标存储不支持回读核验，请自行确认）。';
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(msg)));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(content: Text('解密导出失败或已取消，未完整写入的文件已尝试清理。')),
+        );
+      }
     }
   }
 
@@ -39,6 +121,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   Widget build(BuildContext context) {
     final files = ref.watch(libraryProvider);
     final library = ref.read(libraryProvider.notifier);
+    final vault = ref.watch(vaultProvider);
     final accent = Theme.of(context).colorScheme.primary;
     return Scaffold(
       body: SafeArea(
@@ -50,161 +133,97 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 SliverPadding(
                   padding: const EdgeInsets.fromLTRB(24, 24, 24, 0),
                   sliver: SliverToBoxAdapter(
-                    child: Row(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.stretch,
                       children: [
-                        Icon(
-                          Icons.play_circle_fill_rounded,
-                          color: accent,
-                          size: 32,
-                        ),
-                        const SizedBox(width: 9),
-                        const Expanded(
-                          child: FittedBox(
-                            fit: BoxFit.scaleDown,
-                            alignment: Alignment.centerLeft,
-                            child: Text(
-                              'Video Private',
-                              style: TextStyle(
-                                fontSize: 21,
-                                fontWeight: FontWeight.w700,
-                                letterSpacing: -0.6,
-                              ),
+                        Row(
+                          children: [
+                            Icon(
+                              Icons.play_circle_fill_rounded,
+                              color: accent,
+                              size: 32,
                             ),
-                          ),
-                        ),
-                        IconButton(
-                          tooltip: '安全与设置',
-                          icon: const Icon(Icons.settings_outlined),
-                          onPressed: () => context.push('/settings'),
-                        ),
-                        IconButton(
-                          tooltip: '立即锁定',
-                          icon: const Icon(Icons.lock_outline_rounded),
-                          onPressed: () =>
-                              ref.read(authProvider.notifier).lockNow(),
-                        ),
-                        IconButton(
-                          tooltip: '使用说明',
-                          icon: const Icon(Icons.info_outline_rounded),
-                          onPressed: () => showDialog<void>(
-                            context: context,
-                            builder: (context) => AlertDialog(
-                              title: const Text('单空间隐私与本地播放'),
-                              content: const Text(
-                                '当前版本已完成本地离线登录、SQLCipher 加密空间基座、自动锁定与窗口/视频层防截屏保护。\n\n普通播放仅读取所选文件，不会更改或删除原片；.vpriv 加密入库与原片安全删除将在下一阶段交付。',
-                              ),
-                              actions: [
-                                TextButton(
-                                  onPressed: () => Navigator.pop(context),
-                                  child: const Text('知道了'),
+                            const SizedBox(width: 9),
+                            const Expanded(
+                              child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerLeft,
+                                child: Text(
+                                  'Video Private',
+                                  style: TextStyle(
+                                    fontSize: 21,
+                                    fontWeight: FontWeight.w700,
+                                    letterSpacing: -0.6,
+                                  ),
                                 ),
-                              ],
+                              ),
                             ),
-                          ),
+                            IconButton(
+                              tooltip: '安全与设置',
+                              icon: const Icon(Icons.settings_outlined),
+                              onPressed: () => context.push('/settings'),
+                            ),
+                            IconButton(
+                              tooltip: '立即锁定',
+                              icon: const Icon(Icons.lock_outline_rounded),
+                              onPressed: () =>
+                                  ref.read(authProvider.notifier).lockNow(),
+                            ),
+                            IconButton(
+                              tooltip: '使用说明',
+                              icon: const Icon(Icons.info_outline_rounded),
+                              onPressed: () => showDialog<void>(
+                                context: context,
+                                builder: (context) => AlertDialog(
+                                  title: const Text('私密库与本地播放'),
+                                  content: const Text(
+                                    '当前版本支持离线登录、SQLCipher 空间加密、.vpriv 分块加密复制入库、内存流式解密播放与逐字节一致解密导出。\n\n当前阶段严格仅复制入库，不执行删除原片操作。',
+                                  ),
+                                  actions: [
+                                    TextButton(
+                                      onPressed: () => Navigator.pop(context),
+                                      child: const Text('知道了'),
+                                    ),
+                                  ],
+                                ),
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 16),
+                        SegmentedButton<_HomeTab>(
+                          segments: [
+                            const ButtonSegment<_HomeTab>(
+                              value: _HomeTab.local,
+                              icon: Icon(Icons.folder_open_rounded),
+                              label: Text('普通本地'),
+                            ),
+                            ButtonSegment<_HomeTab>(
+                              value: _HomeTab.vault,
+                              icon: const Icon(Icons.shield_outlined),
+                              label: Text(
+                                vault.items.isEmpty
+                                    ? '私密库'
+                                    : '私密库 (${vault.items.length})',
+                              ),
+                            ),
+                          ],
+                          selected: {_tab},
+                          onSelectionChanged: (selected) {
+                            setState(() => _tab = selected.first);
+                            if (_tab == _HomeTab.vault) {
+                              ref.read(vaultProvider.notifier).refresh();
+                            }
+                          },
                         ),
                       ],
                     ),
                   ),
                 ),
-                if (files.isEmpty)
-                  SliverFillRemaining(
-                    hasScrollBody: false,
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 24,
-                        vertical: 28,
-                      ),
-                      child: Column(
-                        mainAxisAlignment: MainAxisAlignment.center,
-                        children: [
-                          const SizedBox(
-                            width: 300,
-                            height: 185,
-                            child: CustomPaint(painter: _FilmArt()),
-                          ),
-                          const SizedBox(height: 28),
-                          const Text(
-                            '播放本地视频',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              fontSize: 28,
-                              fontWeight: FontWeight.w700,
-                            ),
-                          ),
-                          const SizedBox(height: 12),
-                          const Text(
-                            '选择一个视频直接播放，或多选建立播放列表。\n仅读取所选文件，不会更改原片。',
-                            textAlign: TextAlign.center,
-                            style: TextStyle(
-                              color: Color(0xffa1a9b3),
-                              height: 1.75,
-                            ),
-                          ),
-                          const SizedBox(height: 36),
-                          _actions(),
-                        ],
-                      ),
-                    ),
-                  )
-                else ...[
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(24, 28, 12, 10),
-                    sliver: SliverToBoxAdapter(
-                      child: Row(
-                        children: [
-                          Text(
-                            '播放列表  ${files.length}',
-                            style: const TextStyle(
-                              fontSize: 22,
-                              fontWeight: FontWeight.bold,
-                            ),
-                          ),
-                          const Spacer(),
-                          TextButton(
-                            onPressed: library.clear,
-                            child: const Text('清空列表'),
-                          ),
-                        ],
-                      ),
-                    ),
-                  ),
-                  SliverList.builder(
-                    itemCount: files.length,
-                    itemBuilder: (context, index) {
-                      final file = files[index];
-                      final position = library.resume(file);
-                      return ListTile(
-                        contentPadding: const EdgeInsets.symmetric(
-                          horizontal: 24,
-                          vertical: 6,
-                        ),
-                        leading: CircleAvatar(
-                          backgroundColor: const Color(0xff182b2b),
-                          child: Icon(Icons.play_arrow_rounded, color: accent),
-                        ),
-                        title: Text(
-                          file.name,
-                          maxLines: 1,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                        subtitle: Text(
-                          [
-                            if (file.details.isNotEmpty) file.details,
-                            if (position > Duration.zero)
-                              '继续播放 ${clock(position)}',
-                          ].join('   ·   '),
-                        ),
-                        onTap: () => context.push('/play', extra: file),
-                      );
-                    },
-                  ),
-                  SliverPadding(
-                    padding: const EdgeInsets.fromLTRB(24, 28, 24, 12),
-                    sliver: SliverToBoxAdapter(
-                      child: Center(child: _actions()),
-                    ),
-                  ),
-                ],
+                if (_tab == _HomeTab.local)
+                  ..._buildLocalSlivers(files, library, accent)
+                else
+                  ..._buildVaultSlivers(vault, accent),
               ],
             ),
           ),
@@ -212,6 +231,259 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       ),
     );
   }
+
+  List<Widget> _buildLocalSlivers(
+    List<LocalVideo> files,
+    Library library,
+    Color accent,
+  ) {
+    if (files.isEmpty) {
+      return [
+        SliverFillRemaining(
+          hasScrollBody: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                const SizedBox(
+                  width: 300,
+                  height: 185,
+                  child: CustomPaint(painter: _FilmArt()),
+                ),
+                const SizedBox(height: 28),
+                const Text(
+                  '播放本地视频',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(fontSize: 28, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 12),
+                const Text(
+                  '选择一个视频直接播放，或多选建立播放列表。\n仅读取所选文件，不会更改原片。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Color(0xffa1a9b3), height: 1.75),
+                ),
+                const SizedBox(height: 36),
+                _actions(),
+              ],
+            ),
+          ),
+        ),
+      ];
+    }
+    return [
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(24, 24, 12, 10),
+        sliver: SliverToBoxAdapter(
+          child: Row(
+            children: [
+              Text(
+                '播放列表  ${files.length}',
+                style: const TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+              const Spacer(),
+              TextButton(
+                onPressed: library.clear,
+                child: const Text('清空列表'),
+              ),
+            ],
+          ),
+        ),
+      ),
+      SliverList.builder(
+        itemCount: files.length,
+        itemBuilder: (context, index) {
+          final file = files[index];
+          final position = library.resume(file);
+          return ListTile(
+            contentPadding: const EdgeInsets.symmetric(
+              horizontal: 24,
+              vertical: 6,
+            ),
+            leading: CircleAvatar(
+              backgroundColor: const Color(0xff182b2b),
+              child: Icon(Icons.play_arrow_rounded, color: accent),
+            ),
+            title: Text(
+              file.name,
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Text(
+              [
+                if (file.details.isNotEmpty) file.details,
+                if (position > Duration.zero) '继续播放 ${clock(position)}',
+              ].join('   ·   '),
+            ),
+            onTap: () => context.push('/play', extra: file),
+          );
+        },
+      ),
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(24, 28, 24, 12),
+        sliver: SliverToBoxAdapter(child: Center(child: _actions())),
+      ),
+    ];
+  }
+
+  List<Widget> _buildVaultSlivers(VaultState vault, Color accent) {
+    final busy = vault.busyMessage != null;
+    return [
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(24, 20, 24, 8),
+        sliver: SliverToBoxAdapter(
+          child: Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xff171b21),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.white12),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.verified_user_outlined, color: accent, size: 22),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Text(
+                    '仅复制加密入库 · 不删除原片 · 内存流式解密播放，零明文落盘',
+                    style: TextStyle(fontSize: 13, color: Color(0xffcfd6df)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+      if (busy)
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
+          sliver: SliverToBoxAdapter(
+            child: Row(
+              children: [
+                const SizedBox(
+                  width: 18,
+                  height: 18,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                ),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    vault.busyMessage!,
+                    style: const TextStyle(color: Color(0xffa5efd7)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      if (vault.loading && vault.items.isEmpty)
+        const SliverFillRemaining(
+          hasScrollBody: false,
+          child: Center(child: CircularProgressIndicator()),
+        )
+      else if (vault.items.isEmpty)
+        SliverFillRemaining(
+          hasScrollBody: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.lock_rounded, size: 56, color: accent),
+                const SizedBox(height: 18),
+                const Text(
+                  '私密库为空',
+                  style: TextStyle(fontSize: 24, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  '选择一个本地视频分块加密为 .vpriv 存入应用内部沙盒。\n其他应用、系统相册与 USB 均无法扫描。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Color(0xffa1a9b3), height: 1.65),
+                ),
+                const SizedBox(height: 28),
+                _vaultActions(busy),
+              ],
+            ),
+          ),
+        )
+      else ...[
+        SliverList.builder(
+          itemCount: vault.items.length,
+          itemBuilder: (context, index) {
+            final item = vault.items[index];
+            final thumbBytes = vault.thumbnails[item.id];
+            return ListTile(
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 24,
+                vertical: 6,
+              ),
+              leading: ClipRRect(
+                borderRadius: BorderRadius.circular(8),
+                child: SizedBox(
+                  width: 56,
+                  height: 40,
+                  child: thumbBytes != null
+                      ? Image.memory(
+                          thumbBytes,
+                          fit: BoxFit.cover,
+                          errorBuilder: (_, _, _) => ColoredBox(
+                            color: const Color(0xff182b2b),
+                            child: Icon(Icons.lock_rounded, color: accent),
+                          ),
+                        )
+                      : ColoredBox(
+                          color: const Color(0xff182b2b),
+                          child: Icon(Icons.lock_rounded, color: accent),
+                        ),
+                ),
+              ),
+              title: Text(
+                item.name,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+              ),
+              subtitle: Text(item.details),
+              trailing: IconButton(
+                tooltip: '解密导出',
+                icon: const Icon(Icons.ios_share_rounded),
+                onPressed: busy ? null : () => _exportVaultItem(item),
+              ),
+              onTap: busy ? null : () => _playVaultItem(item),
+            );
+          },
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
+          sliver: SliverToBoxAdapter(child: Center(child: _vaultActions(busy))),
+        ),
+      ],
+    ];
+  }
+
+  Widget _vaultActions(bool busy) => ConstrainedBox(
+    constraints: const BoxConstraints(maxWidth: 340),
+    child: Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        FilledButton.icon(
+          key: const Key('vault_import_copy'),
+          onPressed: busy ? null : () => _importToVault(),
+          icon: const Icon(Icons.enhanced_encryption_outlined),
+          label: const Text('加密导入（仅复制）'),
+        ),
+        const SizedBox(height: 8),
+        TextButton(
+          onPressed: busy ? null : () => _importToVault(all: true),
+          child: const Text('找不到视频？浏览所有文件导入'),
+        ),
+      ],
+    ),
+  );
 
   Widget _actions() => ConstrainedBox(
     constraints: const BoxConstraints(maxWidth: 340),

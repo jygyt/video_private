@@ -54,6 +54,159 @@ class VaultUnlockResponse {
   final VaultSnapshot snapshot;
 }
 
+class VaultItem {
+  const VaultItem({
+    required this.id,
+    required this.name,
+    required this.ext,
+    required this.mime,
+    required this.size,
+    required this.durationMs,
+    required this.width,
+    required this.height,
+    required this.subtitleCount,
+    required this.hasThumbnail,
+    required this.createdAt,
+  });
+
+  final String id;
+  final String name;
+  final String ext;
+  final String mime;
+  final int size;
+  final int durationMs;
+  final int width;
+  final int height;
+  final int subtitleCount;
+  final bool hasThumbnail;
+  final int createdAt;
+
+  String get details => [
+    if (ext.isNotEmpty && ext.length <= 6) ext.toUpperCase(),
+    if (size > 0)
+      size >= 1 << 30
+          ? '${(size / (1 << 30)).toStringAsFixed(2)} GB'
+          : '${(size / (1 << 20)).toStringAsFixed(1)} MB',
+    if (subtitleCount > 0) '$subtitleCount 条字幕',
+  ].join('   ·   ');
+
+  factory VaultItem.fromMap(Map<Object?, Object?> map) => VaultItem(
+    id: (map['id'] as String?) ?? '',
+    name: (map['name'] as String?) ?? '私密视频',
+    ext: (map['ext'] as String?) ?? '',
+    mime: (map['mime'] as String?) ?? 'application/octet-stream',
+    size: (map['size'] as num?)?.toInt() ?? 0,
+    durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
+    width: (map['width'] as num?)?.toInt() ?? 0,
+    height: (map['height'] as num?)?.toInt() ?? 0,
+    subtitleCount: (map['subtitleCount'] as num?)?.toInt() ?? 0,
+    hasThumbnail: (map['hasThumbnail'] as bool?) ?? false,
+    createdAt: (map['createdAt'] as num?)?.toInt() ?? 0,
+  );
+}
+
+class VaultSubtitleRef {
+  const VaultSubtitleRef({
+    required this.uri,
+    required this.name,
+    required this.format,
+    this.language,
+  });
+
+  final String uri;
+  final String name;
+  final String format;
+  final String? language;
+
+  Map<String, Object?> toMedia3Map() => {
+    'uri': uri,
+    'name': name,
+    'format': format,
+    'language': language,
+  };
+
+  factory VaultSubtitleRef.fromMap(Map<Object?, Object?> map, String key) =>
+      VaultSubtitleRef(
+        uri: (map[key] as String?) ?? '',
+        name: (map['name'] as String?) ?? '字幕',
+        format: (map['format'] as String?) ?? 'srt',
+        language: map['language'] as String?,
+      );
+}
+
+class VaultPlaybackGrant {
+  const VaultPlaybackGrant({
+    required this.itemId,
+    required this.streamId,
+    required this.media3Uri,
+    required this.media3Subtitles,
+    required this.mpvUrl,
+    required this.mpvToken,
+    required this.mpvSubtitles,
+    required this.name,
+    required this.ext,
+    required this.mime,
+    required this.size,
+    required this.durationMs,
+  });
+
+  final String itemId;
+  final String streamId;
+  final String media3Uri;
+  final List<VaultSubtitleRef> media3Subtitles;
+  final String mpvUrl;
+  final String mpvToken;
+  final List<VaultSubtitleRef> mpvSubtitles;
+  final String name;
+  final String ext;
+  final String mime;
+  final int size;
+  final int durationMs;
+
+  factory VaultPlaybackGrant.fromMap(Map<Object?, Object?> map) {
+    final rawM3Subs = (map['media3Subtitles'] as List<Object?>?) ?? const [];
+    final rawMpvSubs = (map['mpvSubtitles'] as List<Object?>?) ?? const [];
+    return VaultPlaybackGrant(
+      itemId: (map['itemId'] as String?) ?? '',
+      streamId: (map['streamId'] as String?) ?? '',
+      media3Uri: (map['media3Uri'] as String?) ?? '',
+      media3Subtitles: [
+        for (final row in rawM3Subs)
+          if (row is Map<Object?, Object?>)
+            VaultSubtitleRef.fromMap(row, 'uri'),
+      ],
+      mpvUrl: (map['mpvUrl'] as String?) ?? '',
+      mpvToken: (map['mpvToken'] as String?) ?? '',
+      mpvSubtitles: [
+        for (final row in rawMpvSubs)
+          if (row is Map<Object?, Object?>)
+            VaultSubtitleRef.fromMap(row, 'url'),
+      ],
+      name: (map['name'] as String?) ?? '私密视频',
+      ext: (map['ext'] as String?) ?? '',
+      mime: (map['mime'] as String?) ?? 'application/octet-stream',
+      size: (map['size'] as num?)?.toInt() ?? 0,
+      durationMs: (map['durationMs'] as num?)?.toInt() ?? 0,
+    );
+  }
+}
+
+class VaultExportResult {
+  const VaultExportResult({
+    required this.exportedSize,
+    required this.readbackVerified,
+  });
+
+  final int exportedSize;
+  final bool readbackVerified;
+
+  factory VaultExportResult.fromMap(Map<Object?, Object?> map) =>
+      VaultExportResult(
+        exportedSize: (map['exportedSize'] as num?)?.toInt() ?? 0,
+        readbackVerified: (map['readbackVerified'] as bool?) ?? false,
+      );
+}
+
 abstract class VaultService {
   void setOnNativeScreenLocked(void Function()? handler);
   Future<VaultSnapshot> status();
@@ -73,6 +226,25 @@ abstract class VaultService {
   });
   Future<VaultSnapshot> lock();
   Future<bool> verifySession(String sessionId);
+
+  Future<List<VaultItem>> listItems(String sessionId);
+  Future<Uint8List?> readThumbnail({
+    required String sessionId,
+    required String itemId,
+  });
+  Future<VaultItem?> importPickCopyOnly({
+    required String sessionId,
+    bool all = false,
+  });
+  Future<VaultPlaybackGrant> createPlaybackGrant({
+    required String sessionId,
+    required String itemId,
+  });
+  Future<void> closePlaybackGrant(String streamId);
+  Future<VaultExportResult?> exportPickDecrypted({
+    required String sessionId,
+    required String itemId,
+  });
 }
 
 class MethodChannelVaultService implements VaultService {
@@ -93,6 +265,14 @@ class MethodChannelVaultService implements VaultService {
   Future<T> _call<T>(String method, [Object? args]) async {
     try {
       return await _channel.invokeMethod<T>(method, args) as T;
+    } on PlatformException catch (e) {
+      throw VaultException(e.code);
+    }
+  }
+
+  Future<T?> _callNullable<T>(String method, [Object? args]) async {
+    try {
+      return await _channel.invokeMethod<T>(method, args);
     } on PlatformException catch (e) {
       throw VaultException(e.code);
     }
@@ -168,6 +348,69 @@ class MethodChannelVaultService implements VaultService {
   @override
   Future<bool> verifySession(String sessionId) async {
     return _call<bool>('verifySession', {'sessionId': sessionId});
+  }
+
+  @override
+  Future<List<VaultItem>> listItems(String sessionId) async {
+    final rows = await _call<List<Object?>>('listItems', {
+      'sessionId': sessionId,
+    });
+    return [
+      for (final row in rows)
+        if (row is Map<Object?, Object?>) VaultItem.fromMap(row),
+    ];
+  }
+
+  @override
+  Future<Uint8List?> readThumbnail({
+    required String sessionId,
+    required String itemId,
+  }) async {
+    return _callNullable<Uint8List>('readThumbnail', {
+      'sessionId': sessionId,
+      'itemId': itemId,
+    });
+  }
+
+  @override
+  Future<VaultItem?> importPickCopyOnly({
+    required String sessionId,
+    bool all = false,
+  }) async {
+    final map = await _callNullable<Map<Object?, Object?>>(
+      'importPickCopyOnly',
+      {'sessionId': sessionId, 'all': all},
+    );
+    return map == null ? null : VaultItem.fromMap(map);
+  }
+
+  @override
+  Future<VaultPlaybackGrant> createPlaybackGrant({
+    required String sessionId,
+    required String itemId,
+  }) async {
+    final map = await _call<Map<Object?, Object?>>('createPlaybackGrant', {
+      'sessionId': sessionId,
+      'itemId': itemId,
+    });
+    return VaultPlaybackGrant.fromMap(map);
+  }
+
+  @override
+  Future<void> closePlaybackGrant(String streamId) async {
+    await _callNullable<void>('closePlaybackGrant', {'streamId': streamId});
+  }
+
+  @override
+  Future<VaultExportResult?> exportPickDecrypted({
+    required String sessionId,
+    required String itemId,
+  }) async {
+    final map = await _callNullable<Map<Object?, Object?>>(
+      'exportPickDecrypted',
+      {'sessionId': sessionId, 'itemId': itemId},
+    );
+    return map == null ? null : VaultExportResult.fromMap(map);
   }
 }
 

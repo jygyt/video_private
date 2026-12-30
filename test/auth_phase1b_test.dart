@@ -25,6 +25,12 @@ class FakeVaultService implements VaultService {
   String? _sessionId;
   int _sessionCounter = 1;
   int lockCalls = 0;
+  int importCalls = 0;
+  int exportCalls = 0;
+  VaultItem? nextImportedItem;
+  final List<VaultItem> vaultItems = [];
+  final Map<String, Uint8List> thumbnails = {};
+  final List<String> revokedStreams = [];
   void Function()? _onScreenLocked;
 
   @override
@@ -122,6 +128,85 @@ class FakeVaultService implements VaultService {
   @override
   Future<bool> verifySession(String sessionId) async =>
       _sessionId != null && _sessionId == sessionId;
+
+  @override
+  Future<List<VaultItem>> listItems(String sessionId) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    return List.of(vaultItems);
+  }
+
+  @override
+  Future<Uint8List?> readThumbnail({
+    required String sessionId,
+    required String itemId,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    return thumbnails[itemId];
+  }
+
+  @override
+  Future<VaultItem?> importPickCopyOnly({
+    required String sessionId,
+    bool all = false,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    importCalls++;
+    final item = nextImportedItem;
+    if (item != null && !vaultItems.any((e) => e.id == item.id)) {
+      vaultItems.insert(0, item);
+    }
+    return item;
+  }
+
+  @override
+  Future<VaultPlaybackGrant> createPlaybackGrant({
+    required String sessionId,
+    required String itemId,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    final item = vaultItems.firstWhere((e) => e.id == itemId);
+    final streamId = 'stream-${item.id}';
+    return VaultPlaybackGrant(
+      itemId: item.id,
+      streamId: streamId,
+      media3Uri: 'vpriv://$sessionId/${item.id}',
+      media3Subtitles: const [],
+      mpvUrl: 'http://127.0.0.1:45678/stream/$streamId',
+      mpvToken: 'a' * 64,
+      mpvSubtitles: const [],
+      name: item.name,
+      ext: item.ext,
+      mime: item.mime,
+      size: item.size,
+      durationMs: item.durationMs,
+    );
+  }
+
+  @override
+  Future<void> closePlaybackGrant(String streamId) async {
+    revokedStreams.add(streamId);
+  }
+
+  @override
+  Future<VaultExportResult?> exportPickDecrypted({
+    required String sessionId,
+    required String itemId,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    exportCalls++;
+    final item = vaultItems.firstWhere((e) => e.id == itemId);
+    return VaultExportResult(exportedSize: item.size, readbackVerified: true);
+  }
 }
 
 void main() {

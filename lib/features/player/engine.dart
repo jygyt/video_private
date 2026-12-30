@@ -120,6 +120,10 @@ class Media3Engine extends VideoEngine {
       'ms': position.inMilliseconds,
       'play': playing,
       'speed': speed,
+      if (file.media3Subtitles.isNotEmpty)
+        'subtitles': [
+          for (final sub in file.media3Subtitles) sub.toMedia3Map(),
+        ],
     });
   }
 
@@ -158,9 +162,14 @@ class Media3Engine extends VideoEngine {
 class MpvEngine extends VideoEngine {
   MpvEngine(super.file, super.position, super.playing, super.speed) {
     mpv.MediaKit.ensureInitialized();
+    final allowLoopback = file.isPrivate &&
+        file.mpvUrl != null &&
+        Uri.tryParse(file.mpvUrl!)?.host == '127.0.0.1';
     _player = mpv.Player(
-      configuration: const mpv.PlayerConfiguration(
-        protocolWhitelist: ['fd', 'file', 'pipe', 'data'],
+      configuration: mpv.PlayerConfiguration(
+        protocolWhitelist: allowLoopback
+            ? const ['fd', 'file', 'pipe', 'data', 'http', 'tcp']
+            : const ['fd', 'file', 'pipe', 'data'],
       ),
     );
     _controller = VideoController(_player);
@@ -228,7 +237,29 @@ class MpvEngine extends VideoEngine {
   Future<void> command(String action, [Object? value]) async {
     switch (action) {
       case 'open':
-        await _player.open(mpv.Media(file.uri, start: position), play: playing);
+        if (file.isPrivate) {
+          final url = file.mpvUrl;
+          final token = file.mpvToken;
+          if (url == null ||
+              token == null ||
+              Uri.tryParse(url)?.host != '127.0.0.1') {
+            fail();
+            return;
+          }
+          await _player.open(
+            mpv.Media(
+              url,
+              start: position,
+              httpHeaders: {'X-Stream-Token': token},
+            ),
+            play: playing,
+          );
+        } else {
+          await _player.open(
+            mpv.Media(file.uri, start: position),
+            play: playing,
+          );
+        }
         if (!closed) await _player.setRate(speed);
       case 'pause':
         await _player.pause();
