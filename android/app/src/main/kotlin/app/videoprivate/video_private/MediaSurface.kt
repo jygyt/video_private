@@ -68,55 +68,65 @@ private class MediaSurface(
                 reply.success(null)
                 return@setMethodCallHandler
             }
-            when (call.method) {
-                "open" -> {
-                    val uri = Uri.parse(call.argument<String>("uri"))
-                    if (uri.scheme != "content" && uri.scheme != "vpriv") {
-                        reply.error("source", null, null)
+            try {
+                when (call.method) {
+                    "open" -> {
+                        val uri = Uri.parse(call.argument<String>("uri"))
+                        if (uri.scheme != "content" && uri.scheme != "vpriv") {
+                            reply.error("source", null, null)
+                            return@setMethodCallHandler
+                        }
+                        val builder = MediaItem.Builder().setUri(uri)
+                        val rawSubs = call.argument<List<Map<String, Any?>>>("subtitles")
+                        if (!rawSubs.isNullOrEmpty()) {
+                            val subConfigs = rawSubs.mapNotNull { row ->
+                                val subUriStr = row["uri"] as? String ?: return@mapNotNull null
+                                val subUri = Uri.parse(subUriStr)
+                                if (subUri.scheme != "vpriv-sub") return@mapNotNull null
+                                val format = (row["format"] as? String)?.lowercase()
+                                val mime = when (format) {
+                                    "srt" -> MimeTypes.APPLICATION_SUBRIP
+                                    "vtt" -> MimeTypes.TEXT_VTT
+                                    "ass", "ssa" -> MimeTypes.TEXT_SSA
+                                    else -> MimeTypes.APPLICATION_SUBRIP
+                                }
+                                MediaItem.SubtitleConfiguration.Builder(subUri)
+                                    .setMimeType(mime)
+                                    .setLabel(row["name"] as? String)
+                                    .setLanguage(row["language"] as? String)
+                                    .build()
+                            }
+                            builder.setSubtitleConfigurations(subConfigs)
+                        }
+                        exo.setMediaItem(builder.build(), call.argument<Number>("ms")!!.toLong())
+                        exo.setPlaybackSpeed(call.argument<Number>("speed")!!.toFloat())
+                        exo.playWhenReady = call.argument<Boolean>("play") == true
+                        exo.prepare()
+                    }
+                    "play" -> {
+                        if (exo.playbackState == Player.STATE_ENDED) exo.seekTo(0)
+                        exo.play()
+                    }
+                    "pause" -> exo.pause()
+                    "seek" -> exo.seekTo((call.arguments as Number).toLong())
+                    "speed" -> exo.setPlaybackSpeed((call.arguments as Number).toFloat())
+                    "track" -> selectTrack(call.arguments as String)
+                    "close" -> dispose()
+                    else -> {
+                        reply.notImplemented()
                         return@setMethodCallHandler
                     }
-                    val builder = MediaItem.Builder().setUri(uri)
-                    val rawSubs = call.argument<List<Map<String, Any?>>>("subtitles")
-                    if (!rawSubs.isNullOrEmpty()) {
-                        val subConfigs = rawSubs.mapNotNull { row ->
-                            val subUriStr = row["uri"] as? String ?: return@mapNotNull null
-                            val subUri = Uri.parse(subUriStr)
-                            if (subUri.scheme != "vpriv-sub") return@mapNotNull null
-                            val format = (row["format"] as? String)?.lowercase()
-                            val mime = when (format) {
-                                "srt" -> MimeTypes.APPLICATION_SUBRIP
-                                "vtt" -> MimeTypes.TEXT_VTT
-                                "ass", "ssa" -> MimeTypes.TEXT_SSA
-                                else -> MimeTypes.APPLICATION_SUBRIP
-                            }
-                            MediaItem.SubtitleConfiguration.Builder(subUri)
-                                .setMimeType(mime)
-                                .setLabel(row["name"] as? String)
-                                .setLanguage(row["language"] as? String)
-                                .build()
-                        }
-                        builder.setSubtitleConfigurations(subConfigs)
-                    }
-                    exo.setMediaItem(builder.build(), call.argument<Number>("ms")!!.toLong())
-                    exo.setPlaybackSpeed(call.argument<Number>("speed")!!.toFloat())
-                    exo.playWhenReady = call.argument<Boolean>("play") == true
-                    exo.prepare()
                 }
-                "play" -> {
-                    if (exo.playbackState == Player.STATE_ENDED) exo.seekTo(0)
-                    exo.play()
-                }
-                "pause" -> exo.pause()
-                "seek" -> exo.seekTo((call.arguments as Number).toLong())
-                "speed" -> exo.setPlaybackSpeed((call.arguments as Number).toFloat())
-                "track" -> selectTrack(call.arguments as String)
-                "close" -> dispose()
-                else -> {
-                    reply.notImplemented()
-                    return@setMethodCallHandler
-                }
+                reply.success(null)
+            } catch (_: IllegalStateException) {
+                exo.pause()
+                channel.invokeMethod("failure", "unsupported")
+                reply.success(null)
+            } catch (_: Throwable) {
+                exo.pause()
+                channel.invokeMethod("failure", "failed")
+                reply.success(null)
             }
-            reply.success(null)
         }
     }
 

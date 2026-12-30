@@ -1,21 +1,31 @@
 package app.videoprivate.video_private
 
+import android.Manifest
 import android.app.Activity
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.IntentSender
+import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
+import android.provider.Settings
 import android.view.WindowManager
 import app.videoprivate.video_private.vault.AndroidSourceFileAccessor
+import app.videoprivate.video_private.vault.DeleteStatus
 import app.videoprivate.video_private.vault.InvalidCurrentPasswordException
+import app.videoprivate.video_private.vault.LocalFileSourceAccessor
+import app.videoprivate.video_private.vault.LocalVideoScanner
+import app.videoprivate.video_private.vault.M3u8Parser
+import app.videoprivate.video_private.vault.M3u8PlaylistInputStream
 import app.videoprivate.video_private.vault.UnlockOutcomeKind
 import app.videoprivate.video_private.vault.VaultSessionManager
 import app.videoprivate.video_private.vault.VprivWriteMeta
@@ -24,6 +34,8 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
@@ -67,6 +79,7 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        installDebugCrashRecorder()
         vaultManager = VaultSessionManager(noBackupFilesDir)
         sourceAccessor = AndroidSourceFileAccessor(this, ::launchDeleteIntentSenderAndAwait)
         super.onCreate(savedInstanceState)
@@ -90,6 +103,9 @@ class MainActivity : FlutterActivity() {
         MethodChannel(messenger, "vp/vault").setMethodCallHandler { call, result ->
             handleVaultCall(call, result)
         }
+        MethodChannel(messenger, "vp/scanner").setMethodCallHandler { call, result ->
+            handleScannerCall(call, result)
+        }
         MethodChannel(messenger, "vp/files").setMethodCallHandler { call, result ->
             when {
                 call.method != "pick" -> result.notImplemented()
@@ -105,13 +121,226 @@ class MainActivity : FlutterActivity() {
                     }
                     try {
                         startActivityForResult(request, OPEN_VIDEO)
-                    } catch (_: Exception) {
+                    } catch (_: Throwable) {
                         pendingPick = null
                         result.error("unavailable", null, null)
                     }
                 }
             }
         }
+    }
+
+    private fun handleScannerCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "permissionStatus" -> {
+                val granted = hasFullStorageAccess()
+                result.success(mapOf("hasAllFilesAccess" to granted, "sdkInt" to Build.VERSION.SDK_INT))
+            }
+            "requestAllFilesAccess" -> {
+                if (hasFullStorageAccess()) {
+                    result.success(true)
+                    return
+                }
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                            Uri.parse("package:$packageName")
+                        )
+                        try {
+                            startActivity(intent)
+                        } catch (_: Throwable) {
+                            startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION))
+                        }
+                        result.success(false)
+                    } else {
+                        requestPermissions(
+                            arrayOf(
+                                Manifest.permission.READ_EXTERNAL_STORAGE,
+                                Manifest.permission.WRITE_EXTERNAL_STORAGE
+                            ),
+                            REQ_LEGACY_STORAGE
+                        )
+                        result.success(false)
+                    }
+                } catch (_: Throwable) {
+                    result.error("unavailable", null, null)
+                }
+            }
+            "scanLocalVideos" -> {
+                if (!hasFullStorageAccess()) {
+                    result.error("permission_denied", null, null)
+                    return
+                }
+                vaultWorker.execute {
+                    try {
+                        val root = Environment.getExternalStorageDirectory()
+                        val list = LocalVideoScanner.scan(root).map { it.toMap() }
+                        runOnUiThread { result.success(list) }
+                    } catch (_: Throwable) {
+                        runOnUiThread { result.error("scan_failed", null, null) }
+                    }
+                }
+            }
+            "importScannedItems" -> {
+                val sessionId = call.argument<String>("sessionId") ?: ""
+                val rawItems = call.argument<List<Map<String, Any?>>>("items").orEmpty()
+                val deleteAfterVerify = call.argument<Boolean>("deleteAfterVerify") == true
+                if (!vaultManager.isSessionValid(sessionId)) {
+                    result.error("locked", null, null)
+                    return
+                }
+                vaultWorker.execute {
+                    var importedCount = 0
+                    var failedCount = 0
+                    var deletedCount = 0
+                    var keptCount = 0
+                    try {
+                        for (row in rawItems) {
+                            val path = row["path"] as? String ?: continue
+                            val kind = row["kind"] as? String ?: "single_file"
+                            val displayName = row["name"] as? String ?: File(path).name
+                            val ext = (row["ext"] as? String).orEmpty()
+                            val mime = (row["mime"] as? String).orEmpty()
+                            val durationMs = (row["durationMs"] as? Number)?.toLong() ?: 0L
+                            val file = File(path)
+                            if (!file.isFile) {
+                                failedCount++
+                                continue
+                            }
+                            try {
+                                val record = if (kind == "m3u8_bundle") {
+                                    val parsed = M3u8Parser.parseLocalPlaylist(file)
+                                        ?: throw IllegalStateException("Invalid M3U8 bundle")
+                                    val probe = parsed.segments.firstOrNull()?.let { firstSeg ->
+                                        if (firstSeg.keyFile == null) extractInMemoryFileProbe(firstSeg.file) else null
+                                    }
+                                    val finalName = if (displayName.endsWith(".ts", ignoreCase = true)) {
+                                        displayName
+                                    } else {
+                                        "$displayName.ts"
+                                    }
+                                    M3u8PlaylistInputStream(parsed).use { stream ->
+                                        vaultManager.importCopyOnly(
+                                            sessionId = sessionId,
+                                            videoStream = stream,
+                                            metadata = VprivWriteMeta(
+                                                originalName = finalName,
+                                                ext = "ts",
+                                                mime = "video/mp2t",
+                                                durationMs = parsed.totalDurationMs.takeIf { it > 0L }
+                                                    ?: (probe?.durationMs ?: durationMs),
+                                                width = probe?.width ?: 0,
+                                                height = probe?.height ?: 0,
+                                                thumbnailMime = if (probe?.thumbnailJpeg != null) "image/jpeg" else null
+                                            ),
+                                            thumbnailBytes = probe?.thumbnailJpeg,
+                                            sourceUri = "${LocalFileSourceAccessor.SCHEME_M3U8}${file.canonicalPath}"
+                                        )
+                                    }
+                                } else {
+                                    val probe = extractInMemoryFileProbe(file)
+                                    val resolvedExt = ext.ifBlank { file.extension.lowercase() }
+                                    val resolvedMime = mime.ifBlank { LocalVideoScanner.mimeForExt(resolvedExt) }
+                                    FileInputStream(file).use { stream ->
+                                        vaultManager.importCopyOnly(
+                                            sessionId = sessionId,
+                                            videoStream = stream,
+                                            metadata = VprivWriteMeta(
+                                                originalName = displayName,
+                                                ext = resolvedExt,
+                                                mime = resolvedMime,
+                                                durationMs = probe.durationMs,
+                                                width = probe.width,
+                                                height = probe.height,
+                                                thumbnailMime = if (probe.thumbnailJpeg != null) "image/jpeg" else null
+                                            ),
+                                            thumbnailBytes = probe.thumbnailJpeg,
+                                            sourceUri = "${LocalFileSourceAccessor.SCHEME_FILE}${file.canonicalPath}"
+                                        )
+                                    }
+                                }
+                                importedCount++
+                                if (deleteAfterVerify) {
+                                    val del = vaultManager.deleteOriginalVerified(sessionId, record.id, sourceAccessor)
+                                    if (del.deleteStatus == DeleteStatus.DELETED) deletedCount++ else keptCount++
+                                } else {
+                                    keptCount++
+                                }
+                            } catch (_: SecurityException) {
+                                runOnUiThread { result.error("locked", null, null) }
+                                return@execute
+                            } catch (_: Throwable) {
+                                failedCount++
+                            }
+                        }
+                        val summary = mapOf(
+                            "imported" to importedCount,
+                            "failed" to failedCount,
+                            "deleted" to deletedCount,
+                            "kept" to keptCount
+                        )
+                        runOnUiThread { result.success(summary) }
+                    } catch (_: Throwable) {
+                        runOnUiThread { result.error("import_failed", null, null) }
+                    }
+                }
+            }
+            else -> result.notImplemented()
+        }
+    }
+
+    private fun hasFullStorageAccess(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            Environment.isExternalStorageManager()
+        } else {
+            checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
+        }
+    }
+
+    private fun extractInMemoryFileProbe(file: File): InMemoryVideoProbe {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(file.absolutePath)
+            val duration = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            val width = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val height = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val bitmap = retriever.getFrameAtTime(
+                if (duration > 2000L) 1_000_000L else 0L,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC
+            )
+            val jpeg = bitmap?.let { compressThumbnailBitmap(it) }
+            InMemoryVideoProbe(duration, width, height, jpeg)
+        } catch (_: Throwable) {
+            InMemoryVideoProbe(0L, 0, 0, null)
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    private fun compressThumbnailBitmap(bmp: Bitmap): ByteArray? = try {
+        val maxDim = 480
+        val scaled = if (bmp.width > maxDim || bmp.height > maxDim) {
+            val scale = maxDim.toFloat() / maxOf(bmp.width, bmp.height).toFloat()
+            Bitmap.createScaledBitmap(
+                bmp,
+                (bmp.width * scale).toInt().coerceAtLeast(1),
+                (bmp.height * scale).toInt().coerceAtLeast(1),
+                true
+            )
+        } else {
+            bmp
+        }
+        try {
+            ByteArrayOutputStream().use { out ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 78, out)
+                out.toByteArray()
+            }
+        } finally {
+            if (scaled !== bmp) scaled.recycle()
+        }
+    } finally {
+        bmp.recycle()
     }
 
     private fun handleVaultCall(call: MethodCall, result: MethodChannel.Result) {
@@ -140,7 +369,7 @@ class MainActivity : FlutterActivity() {
                 }
                 try {
                     startActivityForResult(intent, IMPORT_VAULT_VIDEO)
-                } catch (_: Exception) {
+                } catch (_: Throwable) {
                     pendingVaultImport = null
                     result.error("unavailable", null, null)
                 }
@@ -271,6 +500,10 @@ class MainActivity : FlutterActivity() {
                             .map { it.toMap() }
                         runOnUiThread { result.success(list) }
                     }
+                    "readDebugCrash" -> {
+                        val text = readAndClearDebugCrash()
+                        runOnUiThread { result.success(text) }
+                    }
                     "saveHistory" -> {
                         val sessionId = call.argument<String>("sessionId") ?: ""
                         val keyHash = call.argument<String>("keyHash") ?: ""
@@ -308,15 +541,30 @@ class MainActivity : FlutterActivity() {
 
     @Deprecated("FlutterActivity forwards legacy activity results")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
-        when (requestCode) {
-            OPEN_VIDEO -> handleOrdinaryPickResult(resultCode, data)
-            IMPORT_VAULT_VIDEO -> handleVaultImportResult(resultCode, data)
-            EXPORT_VAULT_VIDEO -> handleVaultExportResult(resultCode, data)
-            DELETE_CONFIRM_SENDER -> {
-                pendingDeleteApproved.set(resultCode == Activity.RESULT_OK)
-                pendingDeleteLatch?.countDown()
+        try {
+            when (requestCode) {
+                OPEN_VIDEO -> handleOrdinaryPickResult(resultCode, data)
+                IMPORT_VAULT_VIDEO -> handleVaultImportResult(resultCode, data)
+                EXPORT_VAULT_VIDEO -> handleVaultExportResult(resultCode, data)
+                DELETE_CONFIRM_SENDER -> {
+                    pendingDeleteApproved.set(resultCode == Activity.RESULT_OK)
+                    pendingDeleteLatch?.countDown()
+                }
+                else -> super.onActivityResult(requestCode, resultCode, data)
             }
-            else -> super.onActivityResult(requestCode, resultCode, data)
+        } catch (_: Throwable) {
+            pendingPick?.let { p ->
+                pendingPick = null
+                runCatching { p.error("picker_failed", null, null) }
+            }
+            pendingVaultImport?.let { imp ->
+                pendingVaultImport = null
+                runCatching { imp.reply.error("import_failed", null, null) }
+            }
+            pendingVaultExport?.let { exp ->
+                pendingVaultExport = null
+                runCatching { exp.reply.error("export_failed", null, null) }
+            }
         }
     }
 
@@ -497,6 +745,45 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun installDebugCrashRecorder() {
+        val isDebug = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebug) return
+        val previous = Thread.getDefaultUncaughtExceptionHandler()
+        val crashFile = File(noBackupFilesDir, "debug_last_crash.txt")
+        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
+            runCatching {
+                val sb = StringBuilder()
+                sb.append("Thread: ").append(thread.name).append('\n')
+                var cur: Throwable? = throwable
+                var depth = 0
+                while (cur != null && depth < 3) {
+                    if (depth > 0) sb.append("Caused by: ")
+                    sb.append(cur.javaClass.name).append('\n')
+                    cur.stackTrace.take(12).forEach { frame ->
+                        sb.append("  at ")
+                            .append(frame.className).append('.')
+                            .append(frame.methodName)
+                            .append('(').append(frame.fileName ?: "?").append(':').append(frame.lineNumber).append(")\n")
+                    }
+                    cur = cur.cause
+                    depth++
+                }
+                crashFile.writeText(sb.toString())
+            }
+            previous?.uncaughtException(thread, throwable)
+        }
+    }
+
+    private fun readAndClearDebugCrash(): String? {
+        val isDebug = (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
+        if (!isDebug) return null
+        val crashFile = File(noBackupFilesDir, "debug_last_crash.txt")
+        if (!crashFile.isFile) return null
+        val text = runCatching { crashFile.readText() }.getOrNull()
+        runCatching { crashFile.delete() }
+        return text
+    }
+
     private fun launchDeleteIntentSenderAndAwait(sender: IntentSender): Boolean {
         val latch = CountDownLatch(1)
         pendingDeleteApproved.set(false)
@@ -541,5 +828,6 @@ class MainActivity : FlutterActivity() {
         private const val IMPORT_VAULT_VIDEO = 5019
         private const val EXPORT_VAULT_VIDEO = 5020
         private const val DELETE_CONFIRM_SENDER = 5021
+        private const val REQ_LEGACY_STORAGE = 5022
     }
 }

@@ -3,6 +3,7 @@ package app.videoprivate.video_private.vault
 import android.app.Activity
 import android.app.RecoverableSecurityException
 import android.content.IntentSender
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.provider.DocumentsContract
@@ -17,6 +18,11 @@ class AndroidSourceFileAccessor(
 ) : SourceFileAccessor {
 
     override fun inspect(uri: String): SourceFileProbe? {
+        if (uri.startsWith(LocalFileSourceAccessor.SCHEME_FILE) ||
+            uri.startsWith(LocalFileSourceAccessor.SCHEME_M3U8)
+        ) {
+            return LocalFileSourceAccessor.inspect(uri)
+        }
         val parsed = runCatching { Uri.parse(uri) }.getOrNull() ?: return null
         if (parsed.scheme != "content") return null
         val isMediaStore = parsed.authority == MediaStore.AUTHORITY
@@ -50,12 +56,24 @@ class AndroidSourceFileAccessor(
     }
 
     override fun openInputStream(uri: String): InputStream? {
+        if (uri.startsWith(LocalFileSourceAccessor.SCHEME_FILE) ||
+            uri.startsWith(LocalFileSourceAccessor.SCHEME_M3U8)
+        ) {
+            return LocalFileSourceAccessor.openInputStream(uri)
+        }
         val parsed = runCatching { Uri.parse(uri) }.getOrNull() ?: return null
         if (parsed.scheme != "content") return null
         return runCatching { activity.contentResolver.openInputStream(parsed) }.getOrNull()
     }
 
     override fun executePermanentDelete(uri: String): NativeDeleteExecution {
+        if (uri.startsWith(LocalFileSourceAccessor.SCHEME_FILE) ||
+            uri.startsWith(LocalFileSourceAccessor.SCHEME_M3U8)
+        ) {
+            return LocalFileSourceAccessor.executePermanentDelete(uri) { deletedPath ->
+                notifyMediaRemoved(deletedPath)
+            }
+        }
         val parsed = runCatching { Uri.parse(uri) }.getOrNull()
             ?: return NativeDeleteExecution.NOT_SUPPORTED
         if (parsed.scheme != "content") return NativeDeleteExecution.NOT_SUPPORTED
@@ -97,6 +115,11 @@ class AndroidSourceFileAccessor(
     }
 
     override fun queryExists(uri: String): SourceExistence {
+        if (uri.startsWith(LocalFileSourceAccessor.SCHEME_FILE) ||
+            uri.startsWith(LocalFileSourceAccessor.SCHEME_M3U8)
+        ) {
+            return LocalFileSourceAccessor.queryExists(uri)
+        }
         val parsed = runCatching { Uri.parse(uri) }.getOrNull() ?: return SourceExistence.UNKNOWN
         if (parsed.scheme != "content") return SourceExistence.UNKNOWN
         return try {
@@ -122,4 +145,26 @@ class AndroidSourceFileAccessor(
     }
 
     override fun queryMediaIndexExists(uri: String): SourceExistence = queryExists(uri)
+
+    private fun notifyMediaRemoved(path: String) {
+        runCatching {
+            MediaScannerConnection.scanFile(activity.applicationContext, arrayOf(path), null, null)
+        }
+        runCatching {
+            activity.contentResolver.delete(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                "${MediaStore.MediaColumns.DATA} = ?",
+                arrayOf(path)
+            )
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            runCatching {
+                activity.contentResolver.delete(
+                    MediaStore.Downloads.EXTERNAL_CONTENT_URI,
+                    "${MediaStore.MediaColumns.DATA} = ?",
+                    arrayOf(path)
+                )
+            }
+        }
+    }
 }

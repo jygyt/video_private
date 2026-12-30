@@ -1,7 +1,9 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../auth/auth_controller.dart';
+import '../auth/vault_service.dart';
 import '../vault/vault_controller.dart';
 
 class SettingsPage extends ConsumerWidget {
@@ -141,6 +143,38 @@ class SettingsPage extends ConsumerWidget {
                     trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () => _runHealthCheck(context, ref),
                   ),
+                  if (kDebugMode)
+                    ListTile(
+                      contentPadding: EdgeInsets.zero,
+                      leading: const Icon(Icons.bug_report_outlined),
+                      title: const Text('查看上次 Debug 脱敏崩溃堆栈'),
+                      subtitle: const Text('仅记录异常类名与行号，不含文件名与密钥'),
+                      trailing: const Icon(Icons.chevron_right_rounded),
+                      onTap: () async {
+                        final trace = await ref
+                            .read(vaultServiceProvider)
+                            .readDebugCrash();
+                        if (!context.mounted) return;
+                        await showDialog<void>(
+                          context: context,
+                          builder: (ctx) => AlertDialog(
+                            title: const Text('上次原生崩溃堆栈（已脱敏）'),
+                            content: SingleChildScrollView(
+                              child: SelectableText(
+                                trace ?? '暂无记录到的崩溃堆栈。',
+                                style: const TextStyle(fontSize: 12),
+                              ),
+                            ),
+                            actions: [
+                              TextButton(
+                                onPressed: () => Navigator.pop(ctx),
+                                child: const Text('关闭'),
+                              ),
+                            ],
+                          ),
+                        );
+                      },
+                    ),
                   const Divider(height: 28),
                   const Text(
                     '本地存储与防丢声明',

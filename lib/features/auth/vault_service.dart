@@ -350,6 +350,7 @@ abstract class VaultService {
   Future<List<VaultDeleteOutcome>> reconcilePendingDeleteRequests(
     String sessionId,
   );
+  Future<String?> readDebugCrash();
 }
 
 class MethodChannelVaultService implements VaultService {
@@ -550,6 +551,11 @@ class MethodChannelVaultService implements VaultService {
       for (final row in rows)
         if (row is Map<Object?, Object?>) VaultDeleteOutcome.fromMap(row),
     ];
+  }
+
+  @override
+  Future<String?> readDebugCrash() async {
+    return _callNullable<String>('readDebugCrash');
   }
 }
 

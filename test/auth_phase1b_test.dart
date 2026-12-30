@@ -269,6 +269,9 @@ class FakeVaultService implements VaultService {
     reconcileCalls++;
     return nextReconcileOutcomes;
   }
+
+  @override
+  Future<String?> readDebugCrash() async => null;
 }
 
 void main() {

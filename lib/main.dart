@@ -9,6 +9,7 @@ import 'features/auth/auth_gate_page.dart';
 import 'features/library/library.dart';
 import 'features/library/library_page.dart';
 import 'features/player/player_page.dart';
+import 'features/scanner/scanner_page.dart';
 import 'features/settings/settings_page.dart';
 
 void main() => runApp(const ProviderScope(child: VideoPrivate()));
@@ -36,6 +37,7 @@ final _router = Provider((ref) {
     routes: [
       GoRoute(path: '/auth', builder: (_, _) => const AuthGatePage()),
       GoRoute(path: '/', builder: (_, _) => const LibraryPage()),
+      GoRoute(path: '/scanner', builder: (_, _) => const ScannerPage()),
       GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
       GoRoute(
         path: '/play',

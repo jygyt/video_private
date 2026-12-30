@@ -540,15 +540,22 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         FilledButton.icon(
+          key: const Key('open_local_scanner_btn'),
+          onPressed: busy ? null : () => context.push('/scanner'),
+          icon: const Icon(Icons.radar_rounded),
+          label: const Text('扫描本地 / 浏览器 / M3U8 聚合导入'),
+        ),
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
           key: const Key('vault_import_copy'),
           onPressed: busy ? null : () => _importToVault(),
           icon: const Icon(Icons.enhanced_encryption_outlined),
-          label: const Text('加密导入（仅复制）'),
+          label: const Text('系统选择器单文件导入（仅复制）'),
         ),
-        const SizedBox(height: 8),
+        const SizedBox(height: 6),
         TextButton(
           onPressed: busy ? null : () => _importToVault(all: true),
-          child: const Text('找不到视频？浏览所有文件导入'),
+          child: const Text('找不到视频？用系统选择器浏览所有文件'),
         ),
       ],
     ),
