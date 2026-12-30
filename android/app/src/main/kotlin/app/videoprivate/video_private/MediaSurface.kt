@@ -82,7 +82,9 @@ private class MediaSurface(
                     "open" -> {
                         val uri = Uri.parse(call.argument<String>("uri"))
                         diagnostics.breadcrumb("MEDIA3_OPEN scheme=${uri.scheme}")
-                        if (uri.scheme != "content" && uri.scheme != "vpriv" && uri.scheme != "file") {
+                        if (uri.scheme != "content" && uri.scheme != "vpriv" &&
+                            uri.scheme != "file" && uri.scheme != "nas"
+                        ) {
                             reply.error("source", null, null)
                             return@setMethodCallHandler
                         }
@@ -92,7 +94,9 @@ private class MediaSurface(
                             val subConfigs = rawSubs.mapNotNull { row ->
                                 val subUriStr = row["uri"] as? String ?: return@mapNotNull null
                                 val subUri = Uri.parse(subUriStr)
-                                if (subUri.scheme != "vpriv-sub") return@mapNotNull null
+                                if (subUri.scheme != "vpriv-sub" && subUri.scheme != "nas-sub") {
+                                    return@mapNotNull null
+                                }
                                 val format = (row["format"] as? String)?.lowercase()
                                 val mime = when (format) {
                                     "srt" -> MimeTypes.APPLICATION_SUBRIP

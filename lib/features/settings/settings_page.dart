@@ -220,9 +220,10 @@ class SettingsPage extends ConsumerWidget {
                   ),
                   const SizedBox(height: 8),
                   const Text(
-                    '• AndroidX Media3 (ExoPlayer) — Apache-2.0\n'
+                    '• AndroidX Media3 (ExoPlayer + HLS) — Apache-2.0\n'
                     '• media_kit / libmpv / FFmpeg — MIT + LGPL-2.1 / LGPL-3.0\n'
                     '• SQLCipher for Android — BSD License\n'
+                    '• smbj (SMB2/SMB3 Client) — Apache-2.0\n'
                     '• argon2kt — MIT License\n'
                     '• Flutter / Dart / Riverpod / GoRouter — BSD-3 / MIT',
                     style: TextStyle(

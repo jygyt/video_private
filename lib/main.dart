@@ -11,6 +11,8 @@ import 'features/auth/auth_gate_page.dart';
 import 'features/auth/vault_service.dart';
 import 'features/library/library.dart';
 import 'features/library/library_page.dart';
+import 'features/nas/nas_browser_page.dart';
+import 'features/nas/nas_service.dart';
 import 'features/player/player_page.dart';
 import 'features/scanner/scanner_page.dart';
 import 'features/settings/settings_page.dart';
@@ -67,6 +69,9 @@ final _router = Provider((ref) {
       if (state.matchedLocation == '/play' && state.extra is! LocalVideo) {
         return '/';
       }
+      if (state.matchedLocation == '/nas-browse' && state.extra is! NasServer) {
+        return '/';
+      }
       return null;
     },
     routes: [
@@ -74,6 +79,11 @@ final _router = Provider((ref) {
       GoRoute(path: '/', builder: (_, _) => const LibraryPage()),
       GoRoute(path: '/scanner', builder: (_, _) => const ScannerPage()),
       GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
+      GoRoute(
+        path: '/nas-browse',
+        builder: (_, state) =>
+            NasBrowserPage(server: state.extra! as NasServer),
+      ),
       GoRoute(
         path: '/play',
         builder: (_, state) => PlayerPage(file: state.extra! as LocalVideo),

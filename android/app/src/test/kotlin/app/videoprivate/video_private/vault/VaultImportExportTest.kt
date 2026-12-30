@@ -147,6 +147,11 @@ private class InMemoryVaultSpaceDb : VaultSpaceDatabase {
         return emptyList()
     }
 
+    override fun listNasServers(): List<app.videoprivate.video_private.nas.NasServerConfig> = emptyList()
+    override fun getNasServer(serverId: String): app.videoprivate.video_private.nas.NasServerConfig? = null
+    override fun upsertNasServer(server: app.videoprivate.video_private.nas.NasServerConfig) {}
+    override fun deleteNasServer(serverId: String) {}
+
     override fun closeAndCheckpoint() {
         closed = true
     }

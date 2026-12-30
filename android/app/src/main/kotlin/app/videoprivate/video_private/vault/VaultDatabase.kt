@@ -1,6 +1,8 @@
 package app.videoprivate.video_private.vault
 
 import android.content.ContentValues
+import app.videoprivate.video_private.nas.NasProtocol
+import app.videoprivate.video_private.nas.NasServerConfig
 import net.zetetic.database.sqlcipher.SQLiteDatabase
 import java.io.File
 
@@ -85,6 +87,10 @@ interface VaultSpaceDatabase {
     fun upsertDeleteRequest(request: DeleteRequestRecord)
     fun getDeleteRequest(requestId: String): DeleteRequestRecord?
     fun listPendingDeleteRequests(): List<DeleteRequestRecord>
+    fun listNasServers(): List<NasServerConfig>
+    fun getNasServer(serverId: String): NasServerConfig?
+    fun upsertNasServer(server: NasServerConfig)
+    fun deleteNasServer(serverId: String)
     fun closeAndCheckpoint()
 }
 
@@ -280,6 +286,72 @@ class SqlCipherSpaceDatabase private constructor(
         return out
     }
 
+    override fun listNasServers(): List<NasServerConfig> {
+        val out = mutableListOf<NasServerConfig>()
+        db.rawQuery(
+            """
+            SELECT id, name, protocol, base_url, share_name, domain, username, password,
+                   allow_plaintext_no_auth, trusted_cert_sha256, created_at
+            FROM nas_servers
+            ORDER BY created_at DESC
+            """.trimIndent(),
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) out.add(readNasServerRow(cursor))
+        }
+        return out
+    }
+
+    override fun getNasServer(serverId: String): NasServerConfig? {
+        db.rawQuery(
+            """
+            SELECT id, name, protocol, base_url, share_name, domain, username, password,
+                   allow_plaintext_no_auth, trusted_cert_sha256, created_at
+            FROM nas_servers
+            WHERE id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(serverId)
+        ).use { cursor ->
+            return if (cursor.moveToFirst()) readNasServerRow(cursor) else null
+        }
+    }
+
+    override fun upsertNasServer(server: NasServerConfig) {
+        val values = ContentValues().apply {
+            put("id", server.id)
+            put("name", server.name)
+            put("protocol", server.protocol.name.lowercase())
+            put("base_url", server.baseUrl)
+            put("share_name", server.shareName)
+            put("domain", server.domain)
+            put("username", server.username)
+            put("password", server.password)
+            put("allow_plaintext_no_auth", if (server.allowPlaintextNoAuth) 1 else 0)
+            put("trusted_cert_sha256", server.trustedCertSha256)
+            put("created_at", server.createdAt)
+        }
+        db.insertWithOnConflict("nas_servers", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun deleteNasServer(serverId: String) {
+        db.delete("nas_servers", "id = ?", arrayOf(serverId))
+    }
+
+    private fun readNasServerRow(cursor: android.database.Cursor): NasServerConfig = NasServerConfig(
+        id = cursor.getString(0),
+        name = cursor.getString(1),
+        protocol = NasProtocol.fromString(cursor.getString(2)),
+        baseUrl = cursor.getString(3),
+        shareName = cursor.getString(4) ?: "",
+        domain = cursor.getString(5) ?: "",
+        username = cursor.getString(6) ?: "",
+        password = cursor.getString(7) ?: "",
+        allowPlaintextNoAuth = cursor.getInt(8) != 0,
+        trustedCertSha256 = if (cursor.isNull(9)) null else cursor.getString(9),
+        createdAt = cursor.getLong(10)
+    )
+
     private fun queryItems(whereClause: String, args: Array<String>? = null): List<VaultItemRecord> {
         val out = mutableListOf<VaultItemRecord>()
         db.rawQuery(
@@ -459,7 +531,8 @@ class SqlCipherSpaceDatabase private constructor(
                         """.trimIndent()
                     )
                     createDeleteRequestsTable(db)
-                    db.execSQL("PRAGMA user_version = 3")
+                    createNasServersTable(db)
+                    db.execSQL("PRAGMA user_version = 4")
                     db.setTransactionSuccessful()
                 } finally {
                     db.endTransaction()
@@ -482,7 +555,10 @@ class SqlCipherSpaceDatabase private constructor(
                         db.execSQL("ALTER TABLE vault_items ADD COLUMN source_index_state TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'")
                         createDeleteRequestsTable(db)
                     }
-                    db.execSQL("PRAGMA user_version = 3")
+                    if (version < 4) {
+                        createNasServersTable(db)
+                    }
+                    db.execSQL("PRAGMA user_version = 4")
                     db.setTransactionSuccessful()
                 } finally {
                     db.endTransaction()
@@ -502,6 +578,26 @@ class SqlCipherSpaceDatabase private constructor(
                     index_outcome TEXT NOT NULL,
                     reason TEXT NOT NULL,
                     updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+        }
+
+        private fun createNasServersTable(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS nas_servers (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    name TEXT NOT NULL,
+                    protocol TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    share_name TEXT NOT NULL DEFAULT '',
+                    domain TEXT NOT NULL DEFAULT '',
+                    username TEXT NOT NULL DEFAULT '',
+                    password TEXT NOT NULL DEFAULT '',
+                    allow_plaintext_no_auth INTEGER NOT NULL DEFAULT 0,
+                    trusted_cert_sha256 TEXT,
+                    created_at INTEGER NOT NULL
                 )
                 """.trimIndent()
             )

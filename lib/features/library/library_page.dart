@@ -7,10 +7,12 @@ import 'package:material_ui/material_ui.dart';
 
 import '../auth/auth_controller.dart';
 import '../auth/vault_service.dart';
+import '../nas/nas_controller.dart';
+import '../nas/nas_service.dart';
 import '../vault/vault_controller.dart';
 import 'library.dart';
 
-enum _HomeTab { local, vault }
+enum _HomeTab { local, vault, nas }
 
 class LibraryPage extends ConsumerStatefulWidget {
   const LibraryPage({super.key});
@@ -208,6 +210,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final files = ref.watch(libraryProvider);
     final library = ref.read(libraryProvider.notifier);
     final vault = ref.watch(vaultProvider);
+    final nas = ref.watch(nasProvider);
     final pendingShares = ref.watch(
       authProvider.select((s) => s.pendingShareCount),
     );
@@ -296,12 +299,19 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                                     : '私密库 (${vault.items.length})',
                               ),
                             ),
+                            const ButtonSegment<_HomeTab>(
+                              value: _HomeTab.nas,
+                              icon: Icon(Icons.dns_outlined),
+                              label: Text('NAS'),
+                            ),
                           ],
                           selected: {_tab},
                           onSelectionChanged: (selected) {
                             setState(() => _tab = selected.first);
                             if (_tab == _HomeTab.vault) {
                               ref.read(vaultProvider.notifier).refresh();
+                            } else if (_tab == _HomeTab.nas) {
+                              ref.read(nasProvider.notifier).refresh();
                             }
                           },
                         ),
@@ -345,8 +355,10 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 ),
                 if (_tab == _HomeTab.local)
                   ..._buildLocalSlivers(files, library, accent)
+                else if (_tab == _HomeTab.vault)
+                  ..._buildVaultSlivers(vault, accent)
                 else
-                  ..._buildVaultSlivers(vault, accent),
+                  ..._buildNasSlivers(nas, accent),
               ],
             ),
           ),
@@ -598,6 +610,125 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     ];
   }
 
+  Future<void> _showAddNasDialog() async {
+    final added = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const _NasServerDialog(),
+    );
+    if (added == true && mounted) {
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(const SnackBar(content: Text('NAS 站点已加密保存至当前空间。')));
+    }
+  }
+
+  List<Widget> _buildNasSlivers(NasState nas, Color accent) {
+    return [
+      SliverPadding(
+        padding: const EdgeInsets.fromLTRB(24, 20, 24, 8),
+        sliver: SliverToBoxAdapter(
+          child: Container(
+            padding: const EdgeInsets.all(14),
+            decoration: BoxDecoration(
+              color: const Color(0xff171b21),
+              borderRadius: BorderRadius.circular(12),
+              border: Border.all(color: Colors.white12),
+            ),
+            child: Row(
+              children: [
+                Icon(Icons.dns_outlined, color: accent, size: 22),
+                const SizedBox(width: 12),
+                const Expanded(
+                  child: Text(
+                    'WebDAV / SMB v2/v3 只读流式播放 · 16 MiB 有界缓冲 · 按空间加密隔离',
+                    style: TextStyle(fontSize: 13, color: Color(0xffcfd6df)),
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+      if (nas.loading && nas.servers.isEmpty)
+        const SliverFillRemaining(
+          hasScrollBody: false,
+          child: Center(child: CircularProgressIndicator()),
+        )
+      else if (nas.servers.isEmpty)
+        SliverFillRemaining(
+          hasScrollBody: false,
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 28),
+            child: Column(
+              mainAxisAlignment: MainAxisAlignment.center,
+              children: [
+                Icon(Icons.cloud_outlined, size: 56, color: accent),
+                const SizedBox(height: 16),
+                const Text(
+                  '连接局域网 / NAS 片库',
+                  style: TextStyle(fontSize: 22, fontWeight: FontWeight.w700),
+                ),
+                const SizedBox(height: 10),
+                const Text(
+                  '支持群晖、飞牛、极空间、Alist（WebDAV）及 SMB 共享目录。\n仅只读流式播放，凭据加密存于当前空间库。',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(color: Color(0xffa1a9b3), height: 1.65),
+                ),
+                const SizedBox(height: 24),
+                FilledButton.icon(
+                  key: const Key('nas_add_server_btn'),
+                  onPressed: _showAddNasDialog,
+                  icon: const Icon(Icons.add_rounded),
+                  label: const Text('添加 NAS 站点'),
+                ),
+              ],
+            ),
+          ),
+        )
+      else ...[
+        SliverList.builder(
+          itemCount: nas.servers.length,
+          itemBuilder: (context, index) {
+            final server = nas.servers[index];
+            return ListTile(
+              contentPadding: const EdgeInsets.symmetric(
+                horizontal: 24,
+                vertical: 6,
+              ),
+              leading: CircleAvatar(
+                backgroundColor: const Color(0xff182b2b),
+                child: Icon(Icons.storage_rounded, color: accent),
+              ),
+              title: Text(server.name),
+              subtitle: Text(server.subtitle),
+              trailing: IconButton(
+                tooltip: '删除站点',
+                icon: const Icon(Icons.delete_outline_rounded),
+                onPressed: () =>
+                    ref.read(nasProvider.notifier).deleteServer(server.id),
+              ),
+              onTap: () => context.push('/nas-browse', extra: server),
+            );
+          },
+        ),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(24, 20, 24, 16),
+          sliver: SliverToBoxAdapter(
+            child: Center(
+              child: FilledButton.icon(
+                key: const Key('nas_add_server_btn'),
+                onPressed: _showAddNasDialog,
+                icon: const Icon(Icons.add_rounded),
+                label: const Text('添加 NAS 站点'),
+              ),
+            ),
+          ),
+        ),
+      ],
+    ];
+  }
+
   Widget _vaultActions(bool busy) => ConstrainedBox(
     constraints: const BoxConstraints(maxWidth: 340),
     child: Column(
@@ -722,4 +853,200 @@ class _FilmArt extends CustomPainter {
 
   @override
   bool shouldRepaint(_FilmArt oldDelegate) => false;
+}
+
+class _NasServerDialog extends ConsumerStatefulWidget {
+  const _NasServerDialog();
+
+  @override
+  ConsumerState<_NasServerDialog> createState() => _NasServerDialogState();
+}
+
+class _NasServerDialogState extends ConsumerState<_NasServerDialog> {
+  String _protocol = 'webdav';
+  final _nameCtrl = TextEditingController();
+  final _urlCtrl = TextEditingController();
+  final _shareCtrl = TextEditingController();
+  final _userCtrl = TextEditingController();
+  final _passCtrl = TextEditingController();
+  bool _allowPlaintextNoAuth = false;
+  bool _saving = false;
+  String? _error;
+
+  @override
+  void dispose() {
+    _nameCtrl.dispose();
+    _urlCtrl.dispose();
+    _shareCtrl.dispose();
+    _userCtrl.dispose();
+    _passCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_urlCtrl.text.trim().isEmpty) {
+      setState(() => _error = _protocol == 'smb' ? '请输入 SMB 主机 IP。' : '请输入 WebDAV HTTPS 地址。');
+      return;
+    }
+    if (_protocol == 'smb' && _shareCtrl.text.trim().isEmpty) {
+      setState(() => _error = '请输入 SMB 共享目录名。');
+      return;
+    }
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    try {
+      await ref
+          .read(nasProvider.notifier)
+          .saveServer(
+            server: NasServer(
+              id: '',
+              name: _nameCtrl.text.trim().isEmpty
+                  ? _urlCtrl.text.trim()
+                  : _nameCtrl.text.trim(),
+              protocol: _protocol,
+              baseUrl: _urlCtrl.text.trim(),
+              shareName: _shareCtrl.text.trim(),
+              username: _userCtrl.text.trim(),
+              allowPlaintextNoAuth: _allowPlaintextNoAuth,
+            ),
+            password: _passCtrl.text,
+          );
+      if (mounted) Navigator.pop(context, true);
+    } on NasException catch (e) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = e.detail ?? '保存失败，请检查地址与协议安全规则（明文 HTTP 禁止发送密码）。';
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(() {
+          _saving = false;
+          _error = '保存站点失败，请重试。';
+        });
+      }
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('添加 NAS 站点'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Wrap(
+              spacing: 8,
+              children: [
+                ChoiceChip(
+                  label: const Text('WebDAV'),
+                  selected: _protocol == 'webdav',
+                  onSelected: (_) => setState(() => _protocol = 'webdav'),
+                ),
+                ChoiceChip(
+                  label: const Text('SMB v2/v3'),
+                  selected: _protocol == 'smb',
+                  onSelected: (_) => setState(() => _protocol = 'smb'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('nas_name_input'),
+              controller: _nameCtrl,
+              enabled: !_saving,
+              decoration: const InputDecoration(
+                labelText: '站点名称',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('nas_url_input'),
+              controller: _urlCtrl,
+              enabled: !_saving,
+              decoration: InputDecoration(
+                labelText: _protocol == 'smb'
+                    ? '主机地址（如 192.168.1.10）'
+                    : 'WebDAV 地址（推荐 https://...）',
+                border: const OutlineInputBorder(),
+              ),
+            ),
+            if (_protocol == 'smb') ...[
+              const SizedBox(height: 10),
+              TextField(
+                key: const Key('nas_share_input'),
+                controller: _shareCtrl,
+                enabled: !_saving,
+                decoration: const InputDecoration(
+                  labelText: '共享目录名（Share）',
+                  border: OutlineInputBorder(),
+                ),
+              ),
+            ],
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('nas_user_input'),
+              controller: _userCtrl,
+              enabled: !_saving,
+              decoration: const InputDecoration(
+                labelText: '用户名（匿名可留空）',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('nas_pass_input'),
+              controller: _passCtrl,
+              obscureText: true,
+              enabled: !_saving,
+              decoration: const InputDecoration(
+                labelText: '密码（匿名可留空）',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_protocol == 'webdav') ...[
+              const SizedBox(height: 6),
+              CheckboxListTile(
+                dense: true,
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                value: _allowPlaintextNoAuth,
+                onChanged: _saving
+                    ? null
+                    : (v) => setState(() => _allowPlaintextNoAuth = v ?? false),
+                title: const Text(
+                  '允许无凭据明文 HTTP 兼容模式',
+                  style: TextStyle(fontSize: 12),
+                ),
+              ),
+            ],
+            if (_error != null) ...[
+              const SizedBox(height: 8),
+              Text(
+                _error!,
+                style: const TextStyle(color: Color(0xffff8a80), fontSize: 12),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _saving ? null : () => Navigator.pop(context, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('nas_save_submit'),
+          onPressed: _saving ? null : _submit,
+          child: Text(_saving ? '保存中…' : '保存'),
+        ),
+      ],
+    );
+  }
 }

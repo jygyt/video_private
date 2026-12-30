@@ -1,5 +1,7 @@
 package app.videoprivate.video_private.vault
 
+import app.videoprivate.video_private.nas.NasSubtitleRef
+import app.videoprivate.video_private.nas.RemoteRandomAccessSource
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
 import java.io.Closeable
@@ -32,10 +34,15 @@ class LocalMediaProxy : Closeable {
         val streamId: String,
         val vaultSessionId: String,
         val tokenUtf8: ByteArray,
-        val file: File,
-        val vmkCopy: ByteArray,
-        val metadata: VprivMetadata,
-        val plaintextSize: Long
+        val file: File?,
+        val vmkCopy: ByteArray?,
+        val metadata: VprivMetadata?,
+        val remoteSource: RemoteRandomAccessSource?,
+        val remoteSubtitleFetcher: ((Int) -> ByteArray)?,
+        val remoteSubtitleRefs: List<NasSubtitleRef>,
+        val mimeType: String,
+        val plaintextSize: Long,
+        val seekable: Boolean
     ) {
         val revoked = AtomicBoolean(false)
         val activeSockets = ConcurrentHashMap.newKeySet<Socket>()
@@ -43,6 +50,7 @@ class LocalMediaProxy : Closeable {
         fun revoke() {
             if (!revoked.compareAndSet(false, true)) return
             VaultCrypto.wipe(vmkCopy, tokenUtf8)
+            runCatching { remoteSource?.close() }
             for (socket in activeSockets) {
                 runCatching { socket.close() }
             }
@@ -84,7 +92,12 @@ class LocalMediaProxy : Closeable {
             file = file,
             vmkCopy = vmk.copyOf(),
             metadata = meta,
-            plaintextSize = size
+            remoteSource = null,
+            remoteSubtitleFetcher = null,
+            remoteSubtitleRefs = emptyList(),
+            mimeType = meta.mime.ifBlank { "application/octet-stream" },
+            plaintextSize = size,
+            seekable = true
         )
         streams[streamId] = entry
         val baseUrl = "http://127.0.0.1:$port/stream/$streamId"
@@ -93,10 +106,50 @@ class LocalMediaProxy : Closeable {
             streamId = streamId,
             videoUrl = baseUrl,
             token = tokenHex,
-            mimeType = meta.mime.ifBlank { "application/octet-stream" },
+            mimeType = entry.mimeType,
             plaintextSize = size,
             subtitleUrls = subUrls,
             subtitleEntries = meta.subtitles
+        )
+    }
+
+    fun registerRemoteStream(
+        vaultSessionId: String,
+        source: RemoteRandomAccessSource,
+        subtitles: List<NasSubtitleRef> = emptyList(),
+        subtitleFetcher: ((Int) -> ByteArray)? = null
+    ): ProxyStreamRegistration {
+        check(!closed.get()) { "LocalMediaProxy is closed" }
+        val streamId = UUID.randomUUID().toString()
+        val tokenHex = VprivFormat.toHex(VaultCrypto.randomBytes(32))
+        val entry = StreamEntry(
+            streamId = streamId,
+            vaultSessionId = vaultSessionId,
+            tokenUtf8 = tokenHex.toByteArray(StandardCharsets.US_ASCII),
+            file = null,
+            vmkCopy = null,
+            metadata = null,
+            remoteSource = source,
+            remoteSubtitleFetcher = subtitleFetcher,
+            remoteSubtitleRefs = subtitles,
+            mimeType = source.mimeType.ifBlank { "application/octet-stream" },
+            plaintextSize = source.length,
+            seekable = source.seekable
+        )
+        streams[streamId] = entry
+        val baseUrl = "http://127.0.0.1:$port/stream/$streamId"
+        val subUrls = subtitles.indices.map { idx -> "$baseUrl/sub/$idx" }
+        val subEntries = subtitles.map {
+            VprivSubtitleEntry(it.name, it.format, 0, 0, null)
+        }
+        return ProxyStreamRegistration(
+            streamId = streamId,
+            videoUrl = baseUrl,
+            token = tokenHex,
+            mimeType = entry.mimeType,
+            plaintextSize = source.length,
+            subtitleUrls = subUrls,
+            subtitleEntries = subEntries
         )
     }
 
@@ -182,7 +235,8 @@ class LocalMediaProxy : Closeable {
                         return
                     }
                     val subIdx = segments[2].toIntOrNull()
-                    if (subIdx == null || subIdx !in entry.metadata.subtitles.indices) {
+                    val subCount = entry.metadata?.subtitles?.size ?: entry.remoteSubtitleRefs.size
+                    if (subIdx == null || subIdx !in 0 until subCount) {
                         writeEmptyResponse(output, 404, "Not Found")
                         return
                     }
@@ -200,7 +254,7 @@ class LocalMediaProxy : Closeable {
 
     private fun serveVideo(req: HttpRequest, entry: StreamEntry, out: OutputStream) {
         val total = entry.plaintextSize
-        val rangeHeader = req.headers["range"]
+        val rangeHeader = if (entry.seekable) req.headers["range"] else null
         val parsedRange = parseRangeHeader(rangeHeader, total)
         when (parsedRange) {
             RangeDecision.Unsatisfiable -> {
@@ -219,21 +273,17 @@ class LocalMediaProxy : Closeable {
                 return
             }
             RangeDecision.Full -> {
-                writeHeaders(
-                    out,
-                    200,
-                    "OK",
-                    mapOf(
-                        "Content-Type" to entry.metadata.mime.ifBlank { "application/octet-stream" },
-                        "Content-Length" to total.toString(),
-                        "Accept-Ranges" to "bytes",
-                        "Cache-Control" to "no-store",
-                        "Connection" to "close"
-                    )
+                val headers = linkedMapOf(
+                    "Content-Type" to entry.mimeType,
+                    "Cache-Control" to "no-store",
+                    "Connection" to "close"
                 )
+                if (total > 0L) headers["Content-Length"] = total.toString()
+                if (entry.seekable) headers["Accept-Ranges"] = "bytes"
+                writeHeaders(out, 200, "OK", headers)
                 out.flush()
                 if (req.method == "HEAD") return
-                streamVideoBytes(entry, 0L, total - 1L, out)
+                streamVideoBytes(entry, 0L, if (total > 0L) total - 1L else Long.MAX_VALUE - 1L, out)
             }
             is RangeDecision.Partial -> {
                 val contentLength = parsedRange.endInclusive - parsedRange.start + 1L
@@ -242,7 +292,7 @@ class LocalMediaProxy : Closeable {
                     206,
                     "Partial Content",
                     mapOf(
-                        "Content-Type" to entry.metadata.mime.ifBlank { "application/octet-stream" },
+                        "Content-Type" to entry.mimeType,
                         "Content-Range" to "bytes ${parsedRange.start}-${parsedRange.endInclusive}/$total",
                         "Content-Length" to contentLength.toString(),
                         "Accept-Ranges" to "bytes",
@@ -263,10 +313,23 @@ class LocalMediaProxy : Closeable {
         endInclusive: Long,
         out: OutputStream
     ) {
-        val vmkSnapshot = entry.vmkCopy.copyOf()
+        val remote = entry.remoteSource
+        if (remote != null) {
+            var cursor = start
+            while (cursor <= endInclusive && !entry.revoked.get()) {
+                val want = minOf(256L * 1024L, endInclusive - cursor + 1L).toInt()
+                val chunk = remote.readRange(cursor, want)
+                if (chunk.isEmpty()) break
+                out.write(chunk)
+                cursor += chunk.size.toLong()
+            }
+            out.flush()
+            return
+        }
+        val vmkSnapshot = entry.vmkCopy!!.copyOf()
         try {
             if (entry.revoked.get()) return
-            VprivReader.open(entry.file, vmkSnapshot).use { reader ->
+            VprivReader.open(entry.file!!, vmkSnapshot).use { reader ->
                 val buf = ByteArray(VprivFormat.DEFAULT_CHUNK_SIZE)
                 var cursor = start
                 while (cursor <= endInclusive && !entry.revoked.get()) {
@@ -289,18 +352,29 @@ class LocalMediaProxy : Closeable {
         subIdx: Int,
         out: OutputStream
     ) {
-        val vmkSnapshot = entry.vmkCopy.copyOf()
-        val bytes = try {
+        val bytes: ByteArray
+        val format: String
+        if (entry.remoteSubtitleFetcher != null) {
             if (entry.revoked.get()) {
                 writeEmptyResponse(out, 403, "Forbidden")
                 return
             }
-            VprivReader.open(entry.file, vmkSnapshot).use { it.readSubtitle(subIdx) }
-        } finally {
-            VaultCrypto.wipe(vmkSnapshot)
+            bytes = entry.remoteSubtitleFetcher.invoke(subIdx)
+            format = entry.remoteSubtitleRefs[subIdx].format
+        } else {
+            val vmkSnapshot = entry.vmkCopy!!.copyOf()
+            bytes = try {
+                if (entry.revoked.get()) {
+                    writeEmptyResponse(out, 403, "Forbidden")
+                    return
+                }
+                VprivReader.open(entry.file!!, vmkSnapshot).use { it.readSubtitle(subIdx) }
+            } finally {
+                VaultCrypto.wipe(vmkSnapshot)
+            }
+            format = entry.metadata!!.subtitles[subIdx].format
         }
-        val subMeta = entry.metadata.subtitles[subIdx]
-        val mime = when (subMeta.format.lowercase()) {
+        val mime = when (format.lowercase()) {
             "srt" -> "application/x-subrip"
             "vtt" -> "text/vtt"
             "ass", "ssa" -> "text/x-ssa"

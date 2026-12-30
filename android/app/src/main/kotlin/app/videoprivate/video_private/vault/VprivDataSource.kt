@@ -9,6 +9,7 @@ import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import app.videoprivate.video_private.nas.RemoteRandomAccessSource
 import java.io.File
 import java.io.IOException
 
@@ -29,6 +30,7 @@ class VprivAwareDataSourceFactory(
     ) : BaseDataSource(/* isNetwork = */ false) {
         private var activeFallback: DataSource? = null
         private var activeReader: VprivReader? = null
+        private var activeNasSource: RemoteRandomAccessSource? = null
         private var subtitleBytes: ByteArray? = null
         private var currentUri: Uri? = null
         private var position: Long = 0L
@@ -40,6 +42,8 @@ class VprivAwareDataSourceFactory(
             return when (uri.scheme) {
                 "vpriv" -> openVideo(uri, dataSpec)
                 "vpriv-sub" -> openSubtitle(uri, dataSpec)
+                "nas" -> openNasVideo(uri, dataSpec)
+                "nas-sub" -> openNasSubtitle(uri, dataSpec)
                 "content" -> {
                     activeFallback = fallback
                     fallback.open(dataSpec)
@@ -121,13 +125,64 @@ class VprivAwareDataSourceFactory(
             return bytesRemaining
         }
 
+        private fun openNasVideo(uri: Uri, dataSpec: DataSpec): Long {
+            transferInitializing(dataSpec)
+            val sessionId = uri.host.orEmpty()
+            val streamId = uri.pathSegments.firstOrNull().orEmpty()
+            if (sessionId.isEmpty() || streamId.isEmpty()) {
+                throw IOException("Invalid nas URI")
+            }
+            val source = vaultManager.getDirectNasSource(sessionId, streamId)
+            activeNasSource = source
+            val total = source.length
+            position = dataSpec.position
+            bytesRemaining = if (total > 0L) {
+                if (position < 0L || position > total) throw IOException("NAS position out of range")
+                val available = total - position
+                if (dataSpec.length != C.LENGTH_UNSET.toLong()) minOf(available, dataSpec.length) else available
+            } else {
+                C.LENGTH_UNSET.toLong()
+            }
+            transferStarted(dataSpec)
+            return bytesRemaining
+        }
+
+        private fun openNasSubtitle(uri: Uri, dataSpec: DataSpec): Long {
+            transferInitializing(dataSpec)
+            val sessionId = uri.host.orEmpty()
+            val segments = uri.pathSegments
+            val streamId = segments.getOrNull(0).orEmpty()
+            val subIdx = segments.getOrNull(1)?.toIntOrNull()
+            if (sessionId.isEmpty() || streamId.isEmpty() || subIdx == null) {
+                throw IOException("Invalid nas-sub URI")
+            }
+            val bytes = vaultManager.readNasSubtitleBytes(sessionId, streamId, subIdx)
+            subtitleBytes = bytes
+            position = dataSpec.position
+            val available = bytes.size.toLong() - position
+            bytesRemaining = if (dataSpec.length != C.LENGTH_UNSET.toLong()) {
+                minOf(available, dataSpec.length)
+            } else {
+                available
+            }
+            transferStarted(dataSpec)
+            return bytesRemaining
+        }
+
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
             activeFallback?.let { return it.read(buffer, offset, length) }
             if (length == 0) return 0
-            if (bytesRemaining <= 0L) return C.RESULT_END_OF_INPUT
-            val toRead = minOf(length.toLong(), bytesRemaining).toInt()
+            if (bytesRemaining == 0L) return C.RESULT_END_OF_INPUT
+            val toRead = if (bytesRemaining > 0L) minOf(length.toLong(), bytesRemaining).toInt() else length
             val readCount = when {
                 activeReader != null -> activeReader!!.readVideoRange(position, toRead, buffer, offset)
+                activeNasSource != null -> {
+                    val bytes = activeNasSource!!.readRange(position, toRead)
+                    if (bytes.isEmpty()) -1 else {
+                        System.arraycopy(bytes, 0, buffer, offset, bytes.size)
+                        bytes.size
+                    }
+                }
                 subtitleBytes != null -> {
                     System.arraycopy(subtitleBytes!!, position.toInt(), buffer, offset, toRead)
                     toRead
@@ -136,7 +191,7 @@ class VprivAwareDataSourceFactory(
             }
             if (readCount <= 0) return C.RESULT_END_OF_INPUT
             position += readCount.toLong()
-            bytesRemaining -= readCount.toLong()
+            if (bytesRemaining > 0L) bytesRemaining -= readCount.toLong()
             bytesTransferred(readCount)
             return readCount
         }
@@ -150,11 +205,12 @@ class VprivAwareDataSourceFactory(
                 currentUri = null
                 return
             }
-            val hadTransfer = activeReader != null || subtitleBytes != null
+            val hadTransfer = activeReader != null || activeNasSource != null || subtitleBytes != null
             activeReader?.let {
                 activeReader = null
                 vaultManager.releaseDirectVprivReader(it)
             }
+            activeNasSource = null
             subtitleBytes?.let {
                 VaultCrypto.wipe(it)
                 subtitleBytes = null

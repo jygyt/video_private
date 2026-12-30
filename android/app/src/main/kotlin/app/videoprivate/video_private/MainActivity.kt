@@ -2,6 +2,7 @@ package app.videoprivate.video_private
 
 import android.Manifest
 import android.app.Activity
+import android.app.PictureInPictureParams
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -19,6 +20,10 @@ import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
+import app.videoprivate.video_private.nas.NasProtocol
+import app.videoprivate.video_private.nas.NasServerConfig
+import app.videoprivate.video_private.nas.NasSubtitleRef
+import app.videoprivate.video_private.nas.UntrustedCertificateException
 import app.videoprivate.video_private.vault.AndroidSourceFileAccessor
 import app.videoprivate.video_private.vault.DebugCrashDiagnostics
 import app.videoprivate.video_private.vault.DeleteStatus
@@ -115,6 +120,9 @@ class MainActivity : FlutterActivity() {
         }
         MethodChannel(messenger, "vp/device").setMethodCallHandler { call, result ->
             handleDeviceCall(call, result)
+        }
+        MethodChannel(messenger, "vp/nas").setMethodCallHandler { call, result ->
+            handleNasCall(call, result)
         }
         MethodChannel(messenger, "vp/files").setMethodCallHandler { call, result ->
             when {
@@ -947,10 +955,99 @@ class MainActivity : FlutterActivity() {
                     window.attributes = lp
                     result.success(null)
                 }
+                "enterPictureInPicture" -> {
+                    val allowPip = (call.arguments as? Map<*, *>)?.get("allowPip") == true
+                    if (!allowPip) {
+                        result.success(false)
+                        return
+                    }
+                    val ok = runCatching {
+                        enterPictureInPictureMode(PictureInPictureParams.Builder().build())
+                        true
+                    }.getOrDefault(false)
+                    result.success(ok)
+                }
                 else -> result.notImplemented()
             }
         } catch (_: Throwable) {
             result.success(null)
+        }
+    }
+
+    private fun handleNasCall(call: MethodCall, result: MethodChannel.Result) {
+        vaultWorker.execute {
+            try {
+                when (call.method) {
+                    "listServers" -> {
+                        val sid = call.argument<String>("sessionId") ?: ""
+                        val list = vaultManager.listNasServers(sid).map { it.toSafeMap() }
+                        runOnUiThread { result.success(list) }
+                    }
+                    "saveServer" -> {
+                        val sid = call.argument<String>("sessionId") ?: ""
+                        val server = NasServerConfig(
+                            id = call.argument<String>("id") ?: "",
+                            name = call.argument<String>("name") ?: "",
+                            protocol = NasProtocol.fromString(call.argument<String>("protocol")),
+                            baseUrl = call.argument<String>("baseUrl") ?: "",
+                            shareName = call.argument<String>("shareName") ?: "",
+                            domain = call.argument<String>("domain") ?: "",
+                            username = call.argument<String>("username") ?: "",
+                            password = call.argument<String>("password") ?: "",
+                            allowPlaintextNoAuth = call.argument<Boolean>("allowPlaintextNoAuth") == true,
+                            trustedCertSha256 = call.argument<String>("trustedCertSha256")
+                        )
+                        val saved = vaultManager.saveNasServer(sid, server).toSafeMap()
+                        runOnUiThread { result.success(saved) }
+                    }
+                    "deleteServer" -> {
+                        val sid = call.argument<String>("sessionId") ?: ""
+                        val serverId = call.argument<String>("serverId") ?: ""
+                        vaultManager.deleteNasServer(sid, serverId)
+                        runOnUiThread { result.success(null) }
+                    }
+                    "browse" -> {
+                        val sid = call.argument<String>("sessionId") ?: ""
+                        val serverId = call.argument<String>("serverId") ?: ""
+                        val subPath = call.argument<String>("subPath") ?: ""
+                        val entries = vaultManager.browseNasDirectory(sid, serverId, subPath)
+                            .map { it.toMap() }
+                        runOnUiThread { result.success(entries) }
+                    }
+                    "createPlaybackGrant" -> {
+                        val sid = call.argument<String>("sessionId") ?: ""
+                        val serverId = call.argument<String>("serverId") ?: ""
+                        val remotePath = call.argument<String>("remotePath") ?: ""
+                        val displayName = call.argument<String>("name") ?: "NAS 视频"
+                        val mime = call.argument<String>("mime") ?: "application/octet-stream"
+                        val rawSubs = call.argument<List<Map<String, Any?>>>("subtitles").orEmpty()
+                        val subs = rawSubs.mapNotNull { row ->
+                            val p = row["path"] as? String ?: return@mapNotNull null
+                            val n = row["name"] as? String ?: "字幕"
+                            val f = row["format"] as? String ?: "srt"
+                            NasSubtitleRef(p, n, f)
+                        }
+                        val grant = vaultManager.createNasPlaybackGrant(
+                            sid,
+                            serverId,
+                            remotePath,
+                            displayName,
+                            mime,
+                            subs
+                        ).toMap()
+                        runOnUiThread { result.success(grant) }
+                    }
+                    else -> runOnUiThread { result.notImplemented() }
+                }
+            } catch (cert: UntrustedCertificateException) {
+                runOnUiThread { result.error("untrusted_cert", cert.certSha256Hex, null) }
+            } catch (_: SecurityException) {
+                runOnUiThread { result.error("locked", null, null) }
+            } catch (arg: IllegalArgumentException) {
+                runOnUiThread { result.error("invalid_argument", arg.message, null) }
+            } catch (_: Throwable) {
+                runOnUiThread { result.error("nas_error", null, null) }
+            }
         }
     }
 

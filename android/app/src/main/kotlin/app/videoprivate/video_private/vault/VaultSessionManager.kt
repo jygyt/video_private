@@ -1,5 +1,16 @@
 package app.videoprivate.video_private.vault
 
+import app.videoprivate.video_private.nas.BoundedChunkCacheSource
+import app.videoprivate.video_private.nas.NasMediaEntry
+import app.videoprivate.video_private.nas.NasProtocol
+import app.videoprivate.video_private.nas.NasSecurityPolicy
+import app.videoprivate.video_private.nas.NasServerConfig
+import app.videoprivate.video_private.nas.NasSubtitleRef
+import app.videoprivate.video_private.nas.RemoteRandomAccessSource
+import app.videoprivate.video_private.nas.SmbNasClient
+import app.videoprivate.video_private.nas.SmbRemoteSource
+import app.videoprivate.video_private.nas.WebDavHttpClient
+import app.videoprivate.video_private.nas.WebDavRemoteSource
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -101,6 +112,11 @@ class VaultSessionManager(
         if (ms > 0) Thread.sleep(ms)
     }
 ) : Closeable {
+    private class ActiveNasStream(
+        val source: RemoteRandomAccessSource,
+        val subtitleFetcher: (Int) -> ByteArray
+    )
+
     private class ActiveSession(
         val sessionId: String,
         val slotIndex: Int,
@@ -112,12 +128,15 @@ class VaultSessionManager(
     ) {
         val activeReaders = ConcurrentHashMap.newKeySet<VprivReader>()
         val activeCancels = ConcurrentHashMap.newKeySet<AtomicBoolean>()
+        val activeNasStreams = ConcurrentHashMap<String, ActiveNasStream>()
 
         fun closeAndWipe() {
             for (flag in activeCancels) flag.set(true)
             activeCancels.clear()
             for (reader in activeReaders) runCatching { reader.close() }
             activeReaders.clear()
+            for (nas in activeNasStreams.values) runCatching { nas.source.close() }
+            activeNasStreams.clear()
             runCatching { database.closeAndCheckpoint() }
             VaultCrypto.wipe(vmk)
         }
@@ -933,7 +952,149 @@ class VaultSessionManager(
     fun closePlaybackGrant(streamId: String) {
         synchronized(lock) {
             proxy?.revokeStream(streamId)
+            active?.activeNasStreams?.remove(streamId)?.let { runCatching { it.source.close() } }
         }
+    }
+
+    fun listNasServers(sessionId: String): List<NasServerConfig> = synchronized(lock) {
+        val session = requireSessionLocked(sessionId)
+        session.database.listNasServers()
+    }
+
+    fun saveNasServer(sessionId: String, server: NasServerConfig): NasServerConfig = synchronized(lock) {
+        val session = requireSessionLocked(sessionId)
+        val existing = if (server.id.isNotBlank()) session.database.getNasServer(server.id) else null
+        val effectivePassword = if (server.password.isEmpty() && existing != null) {
+            existing.password
+        } else {
+            server.password
+        }
+        val toSave = server.copy(
+            id = server.id.ifBlank { UUID.randomUUID().toString() },
+            name = server.name.trim().ifEmpty { server.baseUrl.trim() },
+            baseUrl = server.baseUrl.trim(),
+            shareName = server.shareName.trim(),
+            password = effectivePassword
+        )
+        NasSecurityPolicy.validateServerEndpoint(
+            protocol = toSave.protocol,
+            baseUrl = toSave.baseUrl,
+            username = toSave.username,
+            password = toSave.password,
+            allowPlaintextNoAuth = toSave.allowPlaintextNoAuth,
+            shareName = toSave.shareName
+        )
+        session.database.upsertNasServer(toSave)
+        toSave
+    }
+
+    fun deleteNasServer(sessionId: String, serverId: String) = synchronized(lock) {
+        val session = requireSessionLocked(sessionId)
+        session.database.deleteNasServer(serverId)
+    }
+
+    fun browseNasDirectory(
+        sessionId: String,
+        serverId: String,
+        subPath: String = ""
+    ): List<NasMediaEntry> {
+        val server = synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            session.database.getNasServer(serverId)
+                ?: throw IllegalArgumentException("NAS server not found")
+        }
+        return when (server.protocol) {
+            NasProtocol.WEBDAV -> WebDavHttpClient.listDirectory(server, subPath)
+            NasProtocol.SMB -> SmbNasClient.listDirectory(server, subPath)
+        }
+    }
+
+    fun createNasPlaybackGrant(
+        sessionId: String,
+        serverId: String,
+        remotePath: String,
+        displayName: String,
+        mime: String,
+        subtitles: List<NasSubtitleRef>
+    ): PlaybackGrant {
+        val server = synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            session.database.getNasServer(serverId)
+                ?: throw IllegalArgumentException("NAS server not found")
+        }
+        val rawSource: RemoteRandomAccessSource = when (server.protocol) {
+            NasProtocol.WEBDAV -> {
+                val url = WebDavHttpClient.resolveUrl(server.baseUrl, remotePath)
+                WebDavRemoteSource.open(url, mime, server)
+            }
+            NasProtocol.SMB -> SmbRemoteSource.open(server, remotePath, mime)
+        }
+        val cachedSource = BoundedChunkCacheSource(rawSource)
+        val subFetcher: (Int) -> ByteArray = { idx ->
+            val ref = subtitles[idx]
+            when (server.protocol) {
+                NasProtocol.WEBDAV -> WebDavHttpClient.readSubtitleBytes(server, ref.path)
+                NasProtocol.SMB -> SmbNasClient.readSubtitleBytes(server, ref.path)
+            }
+        }
+        synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            val activeProxy = proxy ?: LocalMediaProxy().also { proxy = it }
+            val reg = activeProxy.registerRemoteStream(
+                vaultSessionId = sessionId,
+                source = cachedSource,
+                subtitles = subtitles,
+                subtitleFetcher = subFetcher
+            )
+            session.activeNasStreams[reg.streamId] = ActiveNasStream(cachedSource, subFetcher)
+            val media3Subs = subtitles.mapIndexed { idx, ref ->
+                mapOf(
+                    "uri" to "nas-sub://$sessionId/${reg.streamId}/$idx",
+                    "name" to ref.name,
+                    "format" to ref.format,
+                    "language" to null
+                )
+            }
+            val mpvSubs = subtitles.mapIndexed { idx, ref ->
+                mapOf(
+                    "url" to reg.subtitleUrls[idx],
+                    "name" to ref.name,
+                    "format" to ref.format,
+                    "language" to null
+                )
+            }
+            val ext = displayName.substringAfterLast('.', "").lowercase()
+            return PlaybackGrant(
+                itemId = "nas:$serverId:$remotePath",
+                streamId = reg.streamId,
+                media3Uri = "nas://$sessionId/${reg.streamId}",
+                media3Subtitles = media3Subs,
+                mpvUrl = reg.videoUrl,
+                mpvToken = reg.token,
+                mpvSubtitles = mpvSubs,
+                name = displayName,
+                ext = ext,
+                mime = cachedSource.mimeType,
+                plaintextSize = cachedSource.length,
+                durationMs = 0L
+            )
+        }
+    }
+
+    fun getDirectNasSource(sessionId: String, streamId: String): RemoteRandomAccessSource =
+        synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            session.activeNasStreams[streamId]?.source
+                ?: throw IOException("NAS playback stream closed or unauthorized")
+        }
+
+    fun readNasSubtitleBytes(sessionId: String, streamId: String, subIndex: Int): ByteArray {
+        val fetcher = synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            session.activeNasStreams[streamId]?.subtitleFetcher
+                ?: throw IOException("NAS subtitle stream closed or unauthorized")
+        }
+        return fetcher(subIndex)
     }
 
     fun exportDecrypted(

@@ -162,8 +162,8 @@ class Media3Engine extends VideoEngine {
 class MpvEngine extends VideoEngine {
   MpvEngine(super.file, super.position, super.playing, super.speed) {
     mpv.MediaKit.ensureInitialized();
-    final allowLoopback = file.isPrivate &&
-        file.mpvUrl != null &&
+    final allowLoopback = file.mpvUrl != null &&
+        file.mpvToken != null &&
         Uri.tryParse(file.mpvUrl!)?.host == '127.0.0.1';
     _player = mpv.Player(
       configuration: mpv.PlayerConfiguration(
@@ -239,12 +239,10 @@ class MpvEngine extends VideoEngine {
   Future<void> command(String action, [Object? value]) async {
     switch (action) {
       case 'open':
-        if (file.isPrivate) {
-          final url = file.mpvUrl;
-          final token = file.mpvToken;
-          if (url == null ||
-              token == null ||
-              Uri.tryParse(url)?.host != '127.0.0.1') {
+        if (file.mpvUrl != null && file.mpvToken != null) {
+          final url = file.mpvUrl!;
+          final token = file.mpvToken!;
+          if (Uri.tryParse(url)?.host != '127.0.0.1') {
             fail();
             return;
           }

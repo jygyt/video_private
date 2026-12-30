@@ -60,6 +60,8 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   bool _wasUnlockedOnDispose = true;
   bool _screenLocked = false;
   bool _landscape = false;
+  bool _backgroundAudio = false;
+  bool _inPip = false;
   _ResizeMode _resizeMode = _ResizeMode.fit;
   double? _preBoostSpeed;
   Timer? _hide;
@@ -169,7 +171,31 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _active = state == AppLifecycleState.resumed;
-    if (!_active) _engine.send('pause');
+    if (_active) _inPip = false;
+    final allowBackground =
+        !widget.file.isPrivate && (_backgroundAudio || _inPip);
+    if (!_active && !allowBackground) {
+      _engine.send('pause');
+    }
+  }
+
+  Future<void> _enterPip() async {
+    if (widget.file.isPrivate) return;
+    _inPip = true;
+    try {
+      final ok = await _deviceChannel.invokeMethod<bool>(
+        'enterPictureInPicture',
+        {'allowPip': true},
+      );
+      if (ok != true && mounted) {
+        _inPip = false;
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('当前设备不支持画中画模式。')));
+      }
+    } catch (_) {
+      _inPip = false;
+    }
   }
 
   @override
@@ -391,6 +417,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                     ),
                 ],
               ),
+              if (!widget.file.isPrivate) ...[
+                const SizedBox(height: 12),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('后台纯音频播放'),
+                  subtitle: const Text('仅普通/NAS 视频可用；锁定或切换空间仍会立即停止'),
+                  value: _backgroundAudio,
+                  onChanged: (v) {
+                    setState(() => _backgroundAudio = v);
+                    Navigator.pop(ctx);
+                  },
+                ),
+              ],
               for (final subtitle in [false, true])
                 if (tracks.any((t) => t.subtitle == subtitle)) ...[
                   const SizedBox(height: 18),
@@ -581,6 +620,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           engine.type.label,
                           style: const TextStyle(color: Colors.white70),
                         ),
+                        if (!widget.file.isPrivate)
+                          IconButton(
+                            tooltip: '画中画',
+                            onPressed: _enterPip,
+                            icon: const Icon(
+                              Icons.picture_in_picture_alt_rounded,
+                            ),
+                          ),
                         IconButton(
                           tooltip: '锁屏防误触',
                           onPressed: () => setState(() {
