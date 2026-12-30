@@ -347,11 +347,14 @@ class FakeVaultService implements VaultService {
   }
 
   @override
-  Future<String?> readDebugCrash() async {
+  Future<String?> readDebugCrash({bool manual = false}) async {
     final text = debugCrashText;
-    debugCrashText = null;
+    if (!manual) debugCrashText = null;
     return text;
   }
+
+  @override
+  Future<void> debugBreadcrumb(String tag) async {}
 }
 
 void main() {

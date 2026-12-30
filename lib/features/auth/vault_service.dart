@@ -382,7 +382,8 @@ abstract class VaultService {
   Future<int> pendingShareCount();
   Future<void> dismissPendingShares();
   Future<ShareImportSummary> importPendingShares(String sessionId);
-  Future<String?> readDebugCrash();
+  Future<String?> readDebugCrash({bool manual = false});
+  Future<void> debugBreadcrumb(String tag);
 }
 
 class MethodChannelVaultService implements VaultService {
@@ -647,8 +648,13 @@ class MethodChannelVaultService implements VaultService {
   }
 
   @override
-  Future<String?> readDebugCrash() async {
-    return _callNullable<String>('readDebugCrash');
+  Future<String?> readDebugCrash({bool manual = false}) async {
+    return _callNullable<String>('readDebugCrash', {'manual': manual});
+  }
+
+  @override
+  Future<void> debugBreadcrumb(String tag) async {
+    await _callNullable<void>('debugBreadcrumb', {'tag': tag});
   }
 }
 

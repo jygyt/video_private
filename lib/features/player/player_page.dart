@@ -1,5 +1,6 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -86,6 +87,15 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   }
 
   void _start(Engine type, Duration position, bool play, double speed) {
+    if (kDebugMode) {
+      unawaited(
+        _vaultService
+            .debugBreadcrumb(
+              'PLAYER_PAGE_INIT engine=${type.name} private=${widget.file.isPrivate} ext=${widget.file.extension}',
+            )
+            .catchError((_) {}),
+      );
+    }
     _engine = ref.read(engineFactory)(type, widget.file, position, play, speed);
     _engine.addListener(_changed);
     if (_resizeMode != _ResizeMode.fit) {

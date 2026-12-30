@@ -19,6 +19,7 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
+import app.videoprivate.video_private.vault.DebugCrashDiagnostics
 import app.videoprivate.video_private.vault.VaultSessionManager
 import app.videoprivate.video_private.vault.VprivAwareDataSourceFactory
 import io.flutter.plugin.common.BinaryMessenger
@@ -30,10 +31,11 @@ import io.flutter.plugin.platform.PlatformViewFactory
 @UnstableApi
 class MediaSurfaceFactory(
     private val messenger: BinaryMessenger,
-    private val vaultManager: VaultSessionManager
+    private val vaultManager: VaultSessionManager,
+    private val diagnostics: DebugCrashDiagnostics
 ) : PlatformViewFactory(StandardMessageCodec.INSTANCE) {
     override fun create(context: Context, viewId: Int, args: Any?): PlatformView =
-        MediaSurface(context, messenger, viewId, vaultManager)
+        MediaSurface(context, messenger, viewId, vaultManager, diagnostics)
 }
 
 // PlayerView's default video output is a SurfaceView. Flutter draws the controls.
@@ -42,28 +44,34 @@ private class MediaSurface(
     context: Context,
     messenger: BinaryMessenger,
     id: Int,
-    vaultManager: VaultSessionManager
+    vaultManager: VaultSessionManager,
+    private val diagnostics: DebugCrashDiagnostics
 ) : PlatformView, Player.Listener {
     private val channel = MethodChannel(messenger, "vp/player/$id")
     private val handler = Handler(Looper.getMainLooper())
-    private val exo = ExoPlayer.Builder(context)
-        .setMediaSourceFactory(
-            DefaultMediaSourceFactory(VprivAwareDataSourceFactory(context, vaultManager))
-        )
-        .build().apply {
-            setAudioAttributes(AudioAttributes.DEFAULT, true)
-            setHandleAudioBecomingNoisy(true)
-            addListener(this@MediaSurface)
-        }
-    private val surface = PlayerView(context).apply {
-        useController = false
-        (videoSurfaceView as? SurfaceView)?.setSecure(true)
-        player = exo
-    }
+    private val exo: ExoPlayer
+    private val surface: PlayerView
     private var closed = false
     private val ticker = Runnable { update() }
 
     init {
+        diagnostics.breadcrumb("MEDIA3_INIT_START id=$id")
+        exo = ExoPlayer.Builder(context)
+            .setMediaSourceFactory(
+                DefaultMediaSourceFactory(VprivAwareDataSourceFactory(context, vaultManager))
+            )
+            .build().apply {
+                setAudioAttributes(AudioAttributes.DEFAULT, true)
+                setHandleAudioBecomingNoisy(true)
+                addListener(this@MediaSurface)
+            }
+        diagnostics.breadcrumb("MEDIA3_EXO_BUILT id=$id")
+        surface = PlayerView(context).apply {
+            useController = false
+            (videoSurfaceView as? SurfaceView)?.setSecure(true)
+            player = exo
+        }
+        diagnostics.breadcrumb("MEDIA3_PLAYERVIEW_READY id=$id")
         channel.setMethodCallHandler { call, reply ->
             if (closed) {
                 reply.success(null)
@@ -73,6 +81,7 @@ private class MediaSurface(
                 when (call.method) {
                     "open" -> {
                         val uri = Uri.parse(call.argument<String>("uri"))
+                        diagnostics.breadcrumb("MEDIA3_OPEN scheme=${uri.scheme}")
                         if (uri.scheme != "content" && uri.scheme != "vpriv") {
                             reply.error("source", null, null)
                             return@setMethodCallHandler
@@ -103,6 +112,7 @@ private class MediaSurface(
                         exo.setPlaybackSpeed(call.argument<Number>("speed")!!.toFloat())
                         exo.playWhenReady = call.argument<Boolean>("play") == true
                         exo.prepare()
+                        diagnostics.breadcrumb("MEDIA3_PREPARE_OK")
                     }
                     "play" -> {
                         if (exo.playbackState == Player.STATE_ENDED) exo.seekTo(0)
@@ -126,11 +136,13 @@ private class MediaSurface(
                     }
                 }
                 reply.success(null)
-            } catch (_: IllegalStateException) {
+            } catch (e: IllegalStateException) {
+                diagnostics.recordThrowable("media3_open_ise", e)
                 exo.pause()
                 channel.invokeMethod("failure", "unsupported")
                 reply.success(null)
-            } catch (_: Throwable) {
+            } catch (t: Throwable) {
+                diagnostics.recordThrowable("media3_cmd_err", t)
                 exo.pause()
                 channel.invokeMethod("failure", "failed")
                 reply.success(null)

@@ -175,7 +175,7 @@ class SettingsPage extends ConsumerWidget {
                       onTap: () async {
                         final trace = await ref
                             .read(vaultServiceProvider)
-                            .readDebugCrash();
+                            .readDebugCrash(manual: true);
                         if (!context.mounted) return;
                         await showDialog<void>(
                           context: context,

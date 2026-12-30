@@ -1,7 +1,10 @@
+import 'package:flutter/foundation.dart' show kDebugMode;
+import 'package:flutter/services.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import 'auth_controller.dart';
+import 'vault_service.dart';
 
 class AuthGatePage extends ConsumerStatefulWidget {
   const AuthGatePage({super.key});
@@ -72,6 +75,56 @@ class _AuthGatePageState extends ConsumerState<AuthGatePage> {
     final error = _localError ?? auth.errorMessage;
 
     return Scaffold(
+      appBar: kDebugMode
+          ? AppBar(
+              backgroundColor: Colors.transparent,
+              elevation: 0,
+              actions: [
+                TextButton.icon(
+                  onPressed: () async {
+                    final dump = await ref
+                        .read(vaultServiceProvider)
+                        .readDebugCrash(manual: true);
+                    if (!context.mounted) return;
+                    await showDialog<void>(
+                      context: context,
+                      builder: (ctx) => AlertDialog(
+                        title: const Text('Debug 诊断轨迹与崩溃日志（已脱敏）'),
+                        content: SizedBox(
+                          width: 380,
+                          height: 420,
+                          child: SingleChildScrollView(
+                            child: SelectableText(
+                              dump ?? '暂无日志。',
+                              style: const TextStyle(
+                                fontSize: 11,
+                                fontFamily: 'monospace',
+                              ),
+                            ),
+                          ),
+                        ),
+                        actions: [
+                          if (dump != null)
+                            TextButton(
+                              onPressed: () {
+                                Clipboard.setData(ClipboardData(text: dump));
+                              },
+                              child: const Text('复制全部'),
+                            ),
+                          TextButton(
+                            onPressed: () => Navigator.pop(ctx),
+                            child: const Text('关闭'),
+                          ),
+                        ],
+                      ),
+                    );
+                  },
+                  icon: const Icon(Icons.bug_report_outlined, size: 18),
+                  label: const Text('崩溃诊断', style: TextStyle(fontSize: 12)),
+                ),
+              ],
+            )
+          : null,
       body: SafeArea(
         child: Center(
           child: SingleChildScrollView(

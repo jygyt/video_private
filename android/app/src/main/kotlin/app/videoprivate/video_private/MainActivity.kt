@@ -2,14 +2,11 @@ package app.videoprivate.video_private
 
 import android.Manifest
 import android.app.Activity
-import android.app.ActivityManager
-import android.app.ApplicationExitInfo
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.IntentSender
-import android.content.pm.ApplicationInfo
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
@@ -23,6 +20,7 @@ import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
 import app.videoprivate.video_private.vault.AndroidSourceFileAccessor
+import app.videoprivate.video_private.vault.DebugCrashDiagnostics
 import app.videoprivate.video_private.vault.DeleteStatus
 import app.videoprivate.video_private.vault.InvalidCurrentPasswordException
 import app.videoprivate.video_private.vault.LocalFileSourceAccessor
@@ -55,6 +53,7 @@ class MainActivity : FlutterActivity() {
     private val vaultWorker = Executors.newFixedThreadPool(4)
     private lateinit var vaultManager: VaultSessionManager
     private lateinit var sourceAccessor: AndroidSourceFileAccessor
+    private lateinit var diagnostics: DebugCrashDiagnostics
     private var vaultEventsChannel: MethodChannel? = null
     private var screenReceiverRegistered = false
 
@@ -83,7 +82,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        installDebugCrashRecorder()
+        diagnostics = DebugCrashDiagnostics(this)
+        diagnostics.installOnLaunch()
         vaultManager = VaultSessionManager(noBackupFilesDir)
         sourceAccessor = AndroidSourceFileAccessor(this, ::launchDeleteIntentSenderAndAwait)
         super.onCreate(savedInstanceState)
@@ -102,7 +102,7 @@ class MainActivity : FlutterActivity() {
         super.configureFlutterEngine(flutterEngine)
         val messenger = flutterEngine.dartExecutor.binaryMessenger
         flutterEngine.platformViewsController.registry.registerViewFactory(
-            "vp/surface", MediaSurfaceFactory(messenger, vaultManager)
+            "vp/surface", MediaSurfaceFactory(messenger, vaultManager, diagnostics)
         )
         vaultEventsChannel = MethodChannel(messenger, "vp/vault_events")
         MethodChannel(messenger, "vp/vault").setMethodCallHandler { call, result ->
@@ -120,9 +120,11 @@ class MainActivity : FlutterActivity() {
                 pendingPick != null -> result.error("busy", null, null)
                 else -> {
                     pendingPick = result
+                    val all = call.argument<Boolean>("all") == true
+                    diagnostics.breadcrumb("PICK_LAUNCH all=$all")
                     val request = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
-                        type = if (call.argument<Boolean>("all") == true) "*/*" else "video/*"
+                        type = if (all) "*/*" else "video/*"
                         putExtra(Intent.EXTRA_LOCAL_ONLY, true)
                         putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -130,7 +132,7 @@ class MainActivity : FlutterActivity() {
                     try {
                         startActivityForResult(request, OPEN_VIDEO)
                     } catch (t: Throwable) {
-                        recordDebugThrowable("pick_launch", t)
+                        diagnostics.recordThrowable("pick_launch", t)
                         pendingPick = null
                         result.error("unavailable", null, null)
                     }
@@ -177,7 +179,9 @@ class MainActivity : FlutterActivity() {
                 }
             }
             "scanLocalVideos" -> {
+                diagnostics.breadcrumb("SCANNER_START")
                 if (!hasFullStorageAccess()) {
+                    diagnostics.breadcrumb("SCANNER_NO_PERM")
                     result.error("permission_denied", null, null)
                     return
                 }
@@ -185,8 +189,10 @@ class MainActivity : FlutterActivity() {
                     try {
                         val root = Environment.getExternalStorageDirectory()
                         val list = LocalVideoScanner.scan(root).map { it.toMap() }
+                        diagnostics.breadcrumb("SCANNER_DONE count=${list.size}")
                         runOnUiThread { result.success(list) }
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        diagnostics.recordThrowable("scanner_scan", t)
                         runOnUiThread { result.error("scan_failed", null, null) }
                     }
                 }
@@ -380,6 +386,7 @@ class MainActivity : FlutterActivity() {
                     return
                 }
                 pendingVaultImport = PendingImportRequest(sessionId, result)
+                diagnostics.breadcrumb("VAULT_IMPORT_LAUNCH all=$all")
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = if (all) "*/*" else "video/*"
@@ -393,7 +400,7 @@ class MainActivity : FlutterActivity() {
                 try {
                     startActivityForResult(intent, IMPORT_VAULT_VIDEO)
                 } catch (t: Throwable) {
-                    recordDebugThrowable("vault_import_launch", t)
+                    diagnostics.recordThrowable("vault_import_launch", t)
                     pendingVaultImport = null
                     result.error("unavailable", null, null)
                 }
@@ -525,8 +532,18 @@ class MainActivity : FlutterActivity() {
                         runOnUiThread { result.success(list) }
                     }
                     "readDebugCrash" -> {
-                        val text = readAndClearDebugCrash()
+                        val manual = call.argument<Boolean>("manual") == true
+                        val text = if (manual) {
+                            diagnostics.readManualDiagnosticDump()
+                        } else {
+                            diagnostics.readAutoCrashReport()
+                        }
                         runOnUiThread { result.success(text) }
+                    }
+                    "debugBreadcrumb" -> {
+                        val tag = call.argument<String>("tag") ?: ""
+                        if (tag.isNotEmpty()) diagnostics.breadcrumb(tag)
+                        runOnUiThread { result.success(null) }
                     }
                     "configureDecoyPassword" -> {
                         val sessionId = call.argument<String>("sessionId") ?: ""
@@ -634,6 +651,7 @@ class MainActivity : FlutterActivity() {
     @Deprecated("FlutterActivity forwards legacy activity results")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         try {
+            diagnostics.breadcrumb("ACTIVITY_RESULT req=$requestCode res=$resultCode")
             when (requestCode) {
                 OPEN_VIDEO -> handleOrdinaryPickResult(resultCode, data)
                 IMPORT_VAULT_VIDEO -> handleVaultImportResult(resultCode, data)
@@ -645,7 +663,7 @@ class MainActivity : FlutterActivity() {
                 else -> super.onActivityResult(requestCode, resultCode, data)
             }
         } catch (t: Throwable) {
-            recordDebugThrowable("onActivityResult_$requestCode", t)
+            diagnostics.recordThrowable("onActivityResult_$requestCode", t)
             pendingPick?.let { p ->
                 pendingPick = null
                 runCatching { p.error("picker_failed", null, null) }
@@ -917,108 +935,6 @@ class MainActivity : FlutterActivity() {
         }
     }
 
-    private fun isDebugBuild(): Boolean =
-        (applicationInfo.flags and ApplicationInfo.FLAG_DEBUGGABLE) != 0
-
-    private fun recordDebugThrowable(tag: String, throwable: Throwable) {
-        if (!isDebugBuild()) return
-        val crashFile = File(noBackupFilesDir, "debug_last_crash.txt")
-        runCatching {
-            val text = formatSanitizedThrowable(tag, throwable)
-            java.io.FileOutputStream(crashFile).use { fos ->
-                fos.write(text.toByteArray(Charsets.UTF_8))
-                fos.flush()
-                fos.fd.sync()
-            }
-        }
-    }
-
-    private fun formatSanitizedThrowable(tag: String, throwable: Throwable): String {
-        val sb = StringBuilder()
-        sb.append("[Debug Crash] ").append(tag)
-            .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n")
-        var cur: Throwable? = throwable
-        var depth = 0
-        while (cur != null && depth < 4) {
-            if (depth > 0) sb.append("Caused by: ")
-            sb.append(cur.javaClass.name).append('\n')
-            cur.stackTrace.take(18).forEach { frame ->
-                sb.append("  at ")
-                    .append(frame.className).append('.')
-                    .append(frame.methodName)
-                    .append('(').append(frame.fileName ?: "?").append(':').append(frame.lineNumber).append(")\n")
-            }
-            cur = cur.cause
-            depth++
-        }
-        return sb.toString()
-    }
-
-    private fun installDebugCrashRecorder() {
-        if (!isDebugBuild()) return
-        val previous = Thread.getDefaultUncaughtExceptionHandler()
-        Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
-            recordDebugThrowable("Uncaught/${thread.name}", throwable)
-            previous?.uncaughtException(thread, throwable)
-        }
-    }
-
-    private fun readAndClearDebugCrash(): String? {
-        if (!isDebugBuild()) return null
-        val crashFile = File(noBackupFilesDir, "debug_last_crash.txt")
-        if (crashFile.isFile) {
-            val text = runCatching { crashFile.readText() }.getOrNull()
-            runCatching { crashFile.delete() }
-            if (!text.isNullOrBlank()) return text
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            return readLatestNativeExitReason()
-        }
-        return null
-    }
-
-    private fun readLatestNativeExitReason(): String? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return null
-        return runCatching {
-            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return null
-            val reasons = am.getHistoricalProcessExitReasons(packageName, 0, 5)
-            val crashExit = reasons.firstOrNull { info ->
-                info.reason == ApplicationExitInfo.REASON_CRASH ||
-                    info.reason == ApplicationExitInfo.REASON_CRASH_NATIVE ||
-                    info.reason == ApplicationExitInfo.REASON_ANR
-            } ?: return null
-            val tsFile = File(noBackupFilesDir, "debug_last_exit_ts.txt")
-            val lastSeen = runCatching { tsFile.readText().trim().toLong() }.getOrDefault(0L)
-            if (crashExit.timestamp <= lastSeen) return null
-            runCatching { tsFile.writeText(crashExit.timestamp.toString()) }
-
-            val reasonName = when (crashExit.reason) {
-                ApplicationExitInfo.REASON_CRASH -> "REASON_CRASH"
-                ApplicationExitInfo.REASON_CRASH_NATIVE -> "REASON_CRASH_NATIVE"
-                ApplicationExitInfo.REASON_ANR -> "REASON_ANR"
-                else -> "REASON_${crashExit.reason}"
-            }
-            val sb = StringBuilder()
-            sb.append("[Android ProcessExit] ").append(reasonName)
-                .append(" status=").append(crashExit.status)
-                .append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n")
-            val desc = crashExit.description?.replace(Regex("(/[^\\s:]+)+"), "<path>")
-            if (!desc.isNullOrBlank()) sb.append("Desc: ").append(desc.take(300)).append('\n')
-            val traceHead = runCatching {
-                crashExit.traceInputStream?.bufferedReader()?.use { reader ->
-                    val lines = mutableListOf<String>()
-                    repeat(25) {
-                        val line = reader.readLine() ?: return@repeat
-                        lines.add(line.replace(Regex("(/[^\\s:]+)+"), "<path>"))
-                    }
-                    lines.joinToString("\n")
-                }
-            }.getOrNull()
-            if (!traceHead.isNullOrBlank()) sb.append(traceHead)
-            sb.toString()
-        }.getOrNull()
-    }
-
     private fun launchDeleteIntentSenderAndAwait(sender: IntentSender): Boolean {
         val latch = CountDownLatch(1)
         pendingDeleteApproved.set(false)
@@ -1028,7 +944,8 @@ class MainActivity : FlutterActivity() {
             try {
                 startIntentSenderForResult(sender, DELETE_CONFIRM_SENDER, null, 0, 0, 0)
                 launched = true
-            } catch (_: Exception) {
+            } catch (t: Throwable) {
+                diagnostics.recordThrowable("delete_intent_sender", t)
                 pendingDeleteApproved.set(false)
                 latch.countDown()
             }
@@ -1039,6 +956,9 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        if (::diagnostics.isInitialized) {
+            diagnostics.breadcrumb("APP_DESTROY")
+        }
         pendingPick = null
         pendingVaultImport = null
         pendingVaultExport = null
