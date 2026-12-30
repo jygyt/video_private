@@ -1,0 +1,172 @@
+package app.videoprivate.video_private
+
+import android.content.Context
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.ui.PlayerView
+import io.flutter.plugin.common.BinaryMessenger
+import io.flutter.plugin.common.MethodChannel
+import io.flutter.plugin.common.StandardMessageCodec
+import io.flutter.plugin.platform.PlatformView
+import io.flutter.plugin.platform.PlatformViewFactory
+
+@UnstableApi
+class MediaSurfaceFactory(private val messenger: BinaryMessenger) :
+    PlatformViewFactory(StandardMessageCodec.INSTANCE) {
+    override fun create(context: Context, viewId: Int, args: Any?): PlatformView =
+        MediaSurface(context, messenger, viewId)
+}
+
+// PlayerView's default video output is a SurfaceView. Flutter draws the controls.
+@UnstableApi
+private class MediaSurface(context: Context, messenger: BinaryMessenger, id: Int) :
+    PlatformView, Player.Listener {
+    private val channel = MethodChannel(messenger, "vp/player/$id")
+    private val handler = Handler(Looper.getMainLooper())
+    private val exo = ExoPlayer.Builder(context).build().apply {
+        setAudioAttributes(AudioAttributes.DEFAULT, true)
+        setHandleAudioBecomingNoisy(true)
+        addListener(this@MediaSurface)
+    }
+    private val surface = PlayerView(context).apply {
+        useController = false
+        player = exo
+    }
+    private var closed = false
+    private val ticker = Runnable { update() }
+
+    init {
+        channel.setMethodCallHandler { call, reply ->
+            if (closed) {
+                reply.success(null)
+                return@setMethodCallHandler
+            }
+            when (call.method) {
+                "open" -> {
+                    val uri = Uri.parse(call.argument<String>("uri"))
+                    if (uri.scheme != "content") {
+                        reply.error("source", null, null)
+                        return@setMethodCallHandler
+                    }
+                    exo.setMediaItem(MediaItem.fromUri(uri), call.argument<Number>("ms")!!.toLong())
+                    exo.setPlaybackSpeed(call.argument<Number>("speed")!!.toFloat())
+                    exo.playWhenReady = call.argument<Boolean>("play") == true
+                    exo.prepare()
+                }
+                "play" -> {
+                    if (exo.playbackState == Player.STATE_ENDED) exo.seekTo(0)
+                    exo.play()
+                }
+                "pause" -> exo.pause()
+                "seek" -> exo.seekTo((call.arguments as Number).toLong())
+                "speed" -> exo.setPlaybackSpeed((call.arguments as Number).toFloat())
+                "track" -> selectTrack(call.arguments as String)
+                "close" -> dispose()
+                else -> {
+                    reply.notImplemented()
+                    return@setMethodCallHandler
+                }
+            }
+            reply.success(null)
+        }
+    }
+
+    private fun update() {
+        if (closed) return
+        handler.removeCallbacks(ticker)
+        surface.keepScreenOn = exo.playWhenReady && exo.playbackState != Player.STATE_ENDED
+        channel.invokeMethod("state", mapOf(
+            "position" to exo.currentPosition.coerceAtLeast(0),
+            "duration" to exo.duration.coerceAtLeast(0),
+            "playing" to (exo.playWhenReady && exo.playbackState != Player.STATE_ENDED),
+            "loading" to (exo.playbackState == Player.STATE_BUFFERING),
+            "seekable" to exo.isCurrentMediaItemSeekable
+        ))
+        if (exo.isPlaying) handler.postDelayed(ticker, 350)
+    }
+
+    override fun onEvents(player: Player, events: Player.Events) = update()
+
+    override fun onPlayerError(error: PlaybackException) {
+        val unsupported = when (error.errorCode) {
+            PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
+            PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED -> true
+            else -> false
+        }
+        channel.invokeMethod("failure", if (unsupported) "unsupported" else "failed")
+    }
+
+    override fun onTracksChanged(tracks: Tracks) {
+        // Media3 can continue with audio only when none of the video formats
+        // is supported. Do not classify disabled or encrypted tracks as unsupported.
+        val videos = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+        if (videos.isNotEmpty() && videos.all { group ->
+                (0 until group.length).all { i ->
+                    group.getTrackSupport(i) == C.FORMAT_UNSUPPORTED_SUBTYPE ||
+                        group.getTrackSupport(i) == C.FORMAT_UNSUPPORTED_TYPE
+                }
+            }) {
+            exo.pause()
+            channel.invokeMethod("failure", "unsupported")
+            return
+        }
+        val rows = mutableListOf<Map<String, Any>>()
+        tracks.groups.forEachIndexed { index, group ->
+            val kind = when (group.type) {
+                C.TRACK_TYPE_AUDIO -> "audio"
+                C.TRACK_TYPE_TEXT -> "text"
+                else -> return@forEachIndexed
+            }
+            for (i in 0 until group.length) {
+                if (!group.isTrackSupported(i)) continue
+                val format = group.getTrackFormat(i)
+                rows.add(mapOf(
+                    "id" to "$index:$i",
+                    "kind" to kind,
+                    "label" to (format.label ?: format.language ?: format.sampleMimeType ?: "#${index + 1}"),
+                    "selected" to group.isTrackSelected(i)
+                ))
+            }
+        }
+        channel.invokeMethod("tracks", rows)
+    }
+
+    private fun selectTrack(id: String) {
+        val builder = exo.trackSelectionParameters.buildUpon()
+        if (id == "off") {
+            builder.setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+        } else {
+            val parts = id.split(":").map { it.toInt() }
+            val group = exo.currentTracks.groups.getOrNull(parts[0]) ?: return
+            if (parts[1] !in 0 until group.length) return
+            builder.setTrackTypeDisabled(group.type, false)
+                .setOverrideForType(TrackSelectionOverride(group.mediaTrackGroup, parts[1]))
+        }
+        exo.trackSelectionParameters = builder.build()
+    }
+
+    override fun getView(): View = surface
+
+    override fun dispose() {
+        if (closed) return
+        closed = true
+        handler.removeCallbacks(ticker)
+        channel.setMethodCallHandler(null)
+        surface.keepScreenOn = false
+        surface.player = null
+        exo.removeListener(this)
+        exo.release()
+    }
+}
