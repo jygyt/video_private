@@ -2,6 +2,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../auth/auth_controller.dart';
+import '../vault/vault_controller.dart';
 
 class SettingsPage extends ConsumerWidget {
   const SettingsPage({super.key});
@@ -23,6 +24,65 @@ class SettingsPage extends ConsumerWidget {
       ScaffoldMessenger.of(
         context,
       ).showSnackBar(const SnackBar(content: Text('登录密码已更新。')));
+    }
+  }
+
+  Future<void> _runHealthCheck(BuildContext context, WidgetRef ref) async {
+    try {
+      final report = await ref
+          .read(vaultProvider.notifier)
+          .runHealthCheckAndRebuild();
+      if (!context.mounted || report == null) return;
+      await showDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Text('空间健康检查报告'),
+          content: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text('健康条目：${report.healthyCount}'),
+              Text('已重建索引：${report.rebuiltCount}'),
+              Text('缺失条目：${report.missingCount}'),
+              Text('损坏文件（已保留）：${report.corruptedCount}'),
+              Text('清理中断残片：${report.tempCleanedCount}'),
+              Text('待核对删除：${report.pendingDeleteCount}'),
+            ],
+          ),
+          actions: [
+            if (report.pendingDeleteCount > 0)
+              TextButton(
+                key: const Key('reconcile_pending_deletes_btn'),
+                onPressed: () async {
+                  Navigator.pop(ctx);
+                  final reconciled = await ref
+                      .read(vaultProvider.notifier)
+                      .reconcilePendingDeletes();
+                  if (context.mounted) {
+                    ScaffoldMessenger.of(context)
+                      ..clearSnackBars()
+                      ..showSnackBar(
+                        SnackBar(
+                          content: Text('已核对 ${reconciled.length} 项未决删除请求状态。'),
+                        ),
+                      );
+                  }
+                },
+                child: const Text('核对未决删除结果'),
+              ),
+            TextButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Text('知道了'),
+            ),
+          ],
+        ),
+      );
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('空间健康检查失败，请重试。')));
+      }
     }
   }
 
@@ -72,6 +132,14 @@ class SettingsPage extends ConsumerWidget {
                     subtitle: const Text('原子更新密钥槽，失败可恢复原配置'),
                     trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () => _showChangePasswordDialog(context),
+                  ),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.health_and_safety_outlined),
+                    title: const Text('空间健康检查与索引重建'),
+                    subtitle: const Text('核验密文完整性、清理中断残片、从密文重建索引并核对未决删除'),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => _runHealthCheck(context, ref),
                   ),
                   const Divider(height: 28),
                   const Text(

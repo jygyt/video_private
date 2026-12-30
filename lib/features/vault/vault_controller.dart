@@ -200,4 +200,72 @@ class VaultController extends Notifier<VaultState> {
       rethrow;
     }
   }
+
+  Future<VaultHealthReport?> runHealthCheckAndRebuild() async {
+    final auth = ref.read(authProvider);
+    final sid = auth.sessionId;
+    if (!auth.isUnlocked || sid == null || state.busyMessage != null) {
+      return null;
+    }
+    state = state.copyWith(busyMessage: '正在执行空间健康检查与索引重建…');
+    try {
+      final report = await _service.runHealthCheckAndRebuild(sid);
+      if (!ref.mounted) return null;
+      state = state.copyWith(clearBusy: true);
+      await refresh();
+      return report;
+    } on VaultException catch (e) {
+      if (!ref.mounted) return null;
+      state = state.copyWith(clearBusy: true);
+      if (e.code == 'locked') {
+        await ref.read(authProvider.notifier).lockNow();
+      }
+      rethrow;
+    } catch (_) {
+      if (ref.mounted) state = state.copyWith(clearBusy: true);
+      rethrow;
+    }
+  }
+
+  Future<VaultDeleteOutcome?> deleteOriginalVerified(VaultItem item) async {
+    final auth = ref.read(authProvider);
+    final sid = auth.sessionId;
+    if (!auth.isUnlocked || sid == null || state.busyMessage != null) {
+      return null;
+    }
+    state = state.copyWith(busyMessage: '正在复核密文与原文件 SHA-256 并安全删除原片…');
+    try {
+      final outcome = await ref
+          .read(authProvider.notifier)
+          .runWithSystemPicker(
+            () => _service.deleteOriginalVerified(
+              sessionId: sid,
+              itemId: item.id,
+            ),
+          );
+      if (!ref.mounted) return null;
+      state = state.copyWith(clearBusy: true);
+      await refresh();
+      return outcome;
+    } on VaultException catch (e) {
+      if (!ref.mounted) return null;
+      state = state.copyWith(clearBusy: true);
+      if (e.code == 'locked') {
+        await ref.read(authProvider.notifier).lockNow();
+      }
+      rethrow;
+    } catch (_) {
+      if (ref.mounted) state = state.copyWith(clearBusy: true);
+      rethrow;
+    }
+  }
+
+  Future<List<VaultDeleteOutcome>> reconcilePendingDeletes() async {
+    final auth = ref.read(authProvider);
+    final sid = auth.sessionId;
+    if (!auth.isUnlocked || sid == null) return const [];
+    final outcomes = await _service.reconcilePendingDeleteRequests(sid);
+    if (ref.mounted) await refresh();
+    return outcomes;
+  }
 }

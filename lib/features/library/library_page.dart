@@ -121,6 +121,60 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     }
   }
 
+  Future<void> _deleteOriginal(VaultItem item) async {
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('安全永久删除原片'),
+        content: Text(
+          '删除前会再次全量复核库内密文与原文件 SHA-256 一致性。\n\n'
+          '确认后将永久删除手机原文件「${item.name}」（不进系统相册回收站，操作不可撤销）。请确认你已了解单机私密库的防丢风险。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('保留原片'),
+          ),
+          FilledButton(
+            key: const Key('confirm_delete_original_submit'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('确认永久删除'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final outcome = await ref
+          .read(vaultProvider.notifier)
+          .deleteOriginalVerified(item);
+      if (!mounted || outcome == null) return;
+      final msg = switch (outcome.deleteStatus) {
+        'DELETED' =>
+          outcome.indexStatus == 'SYNCED'
+              ? '原片已永久删除，系统媒体索引已同步。'
+              : '原片已永久删除（系统索引状态：${outcome.indexStatus}）。',
+        'NOT_SUPPORTED' => '该来源不支持应用删除，原片已保留，请在原应用中清理。',
+        'UNKNOWN' => '删除请求已提交但结果待核对，请稍后在设置页核对状态。',
+        _ => switch (outcome.reason) {
+          'source_mismatch' => '原片已保留：检测到原文件已变化，已阻止删除。',
+          'vault_copy_invalid' => '原片已保留：库内密文复核未通过，已阻止删除。',
+          'user_cancelled' => '原片已保留：你已取消系统删除确认。',
+          _ => '原片已保留：未能完成删除确认。',
+        },
+      };
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(msg)));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('原片删除检查异常，原片已保留。')));
+      }
+    }
+  }
+
   @override
   Widget build(BuildContext context) {
     final files = ref.watch(libraryProvider);
@@ -352,7 +406,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 const SizedBox(width: 12),
                 const Expanded(
                   child: Text(
-                    '仅复制加密入库 · 不删除原片 · 内存流式解密播放，零明文落盘',
+                    '默认仅复制加密入库 · 内存流式解密播放 · 校验后可按条目手动永久删原片',
                     style: TextStyle(fontSize: 13, color: Color(0xffcfd6df)),
                   ),
                 ),
@@ -451,10 +505,21 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 overflow: TextOverflow.ellipsis,
               ),
               subtitle: Text(item.details),
-              trailing: IconButton(
-                tooltip: '解密导出',
-                icon: const Icon(Icons.ios_share_rounded),
-                onPressed: busy ? null : () => _exportVaultItem(item),
+              trailing: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (item.canDeleteOriginal)
+                    IconButton(
+                      tooltip: '安全删除原片',
+                      icon: const Icon(Icons.delete_outline_rounded),
+                      onPressed: busy ? null : () => _deleteOriginal(item),
+                    ),
+                  IconButton(
+                    tooltip: '解密导出',
+                    icon: const Icon(Icons.ios_share_rounded),
+                    onPressed: busy ? null : () => _exportVaultItem(item),
+                  ),
+                ],
               ),
               onTap: busy ? null : () => _playVaultItem(item),
             );

@@ -254,6 +254,7 @@ class SlotConfigStoreTest {
             assertFalse("External files dir forbidden in ${src.name}", content.contains("getExternalFilesDir"))
             assertFalse("External cache dir forbidden in ${src.name}", content.contains("getExternalCacheDir"))
             assertFalse("SharedPreferences forbidden in ${src.name}", content.contains("getSharedPreferences"))
+            assertFalse("MediaStore trash API forbidden in ${src.name}", content.contains("createTrashRequest"))
         }
     }
 

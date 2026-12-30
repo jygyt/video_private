@@ -17,7 +17,11 @@ data class VaultItemRecord(
     val subtitleCount: Int,
     val hasThumbnail: Boolean,
     val sha256Hex: String,
-    val createdAt: Long
+    val createdAt: Long,
+    val status: String = "COMMITTED",
+    val sourceUri: String? = null,
+    val sourceDeleteState: String = "KEPT",
+    val sourceIndexState: String = "NOT_APPLICABLE"
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "id" to id,
@@ -30,9 +34,33 @@ data class VaultItemRecord(
         "height" to height,
         "subtitleCount" to subtitleCount,
         "hasThumbnail" to hasThumbnail,
-        "createdAt" to createdAt
+        "createdAt" to createdAt,
+        "status" to status,
+        "canDeleteOriginal" to (status == "COMMITTED" && !sourceUri.isNullOrBlank() && sourceDeleteState == "KEPT"),
+        "sourceDeleteState" to sourceDeleteState,
+        "sourceIndexState" to sourceIndexState
     )
 }
+
+data class ImportJobRecord(
+    val jobId: String,
+    val targetUuid: String,
+    val state: String,
+    val sha256Hex: String?,
+    val expectedSize: Long?,
+    val updatedAt: Long
+)
+
+data class DeleteRequestRecord(
+    val requestId: String,
+    val itemId: String,
+    val sourceUri: String,
+    val state: String,
+    val deleteOutcome: String,
+    val indexOutcome: String,
+    val reason: String,
+    val updatedAt: Long
+)
 
 interface VaultSpaceDatabase {
     fun savePlaybackHistory(keyHash: String, positionMs: Long, durationMs: Long)
@@ -45,9 +73,17 @@ interface VaultSpaceDatabase {
         sha256Hex: String?,
         expectedSize: Long?
     )
+    fun listPendingImportJobs(): List<ImportJobRecord>
     fun commitVaultItem(jobId: String, item: VaultItemRecord)
+    fun upsertRebuiltVaultItem(item: VaultItemRecord)
+    fun updateVaultItemStatus(itemId: String, status: String)
+    fun updateVaultItemDeleteState(itemId: String, deleteState: String, indexState: String)
     fun listVaultItems(): List<VaultItemRecord>
+    fun listAllVaultItems(): List<VaultItemRecord>
     fun getVaultItem(itemId: String): VaultItemRecord?
+    fun upsertDeleteRequest(request: DeleteRequestRecord)
+    fun getDeleteRequest(requestId: String): DeleteRequestRecord?
+    fun listPendingDeleteRequests(): List<DeleteRequestRecord>
     fun closeAndCheckpoint()
 }
 
@@ -107,25 +143,37 @@ class SqlCipherSpaceDatabase private constructor(
         db.insertWithOnConflict("import_jobs", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
+    override fun listPendingImportJobs(): List<ImportJobRecord> {
+        val out = mutableListOf<ImportJobRecord>()
+        db.rawQuery(
+            """
+            SELECT job_id, target_uuid, state, sha256_hex, expected_size, updated_at
+            FROM import_jobs
+            WHERE state NOT IN ('COMMITTED', 'COMPLETED')
+            ORDER BY updated_at ASC
+            """.trimIndent(),
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                out.add(
+                    ImportJobRecord(
+                        jobId = cursor.getString(0),
+                        targetUuid = cursor.getString(1),
+                        state = cursor.getString(2),
+                        sha256Hex = if (cursor.isNull(3)) null else cursor.getString(3),
+                        expectedSize = if (cursor.isNull(4)) null else cursor.getLong(4),
+                        updatedAt = cursor.getLong(5)
+                    )
+                )
+            }
+        }
+        return out
+    }
+
     override fun commitVaultItem(jobId: String, item: VaultItemRecord) {
         db.beginTransaction()
         try {
-            val values = ContentValues().apply {
-                put("id", item.id)
-                put("file_uuid", item.fileUuid)
-                put("display_name", item.displayName)
-                put("ext", item.ext)
-                put("mime", item.mime)
-                put("status", "COMMITTED")
-                put("sha256_hex", item.sha256Hex)
-                put("plaintext_size", item.plaintextSize)
-                put("duration_ms", item.durationMs)
-                put("width", item.width)
-                put("height", item.height)
-                put("subtitle_count", item.subtitleCount)
-                put("has_thumbnail", if (item.hasThumbnail) 1 else 0)
-                put("created_at", item.createdAt)
-            }
+            val values = itemContentValues(item.copy(status = "COMMITTED"))
             db.insertWithOnConflict("vault_items", null, values, SQLiteDatabase.CONFLICT_REPLACE)
             val jobUpdate = ContentValues().apply {
                 put("state", "COMMITTED")
@@ -140,40 +188,124 @@ class SqlCipherSpaceDatabase private constructor(
         }
     }
 
-    override fun listVaultItems(): List<VaultItemRecord> {
+    override fun upsertRebuiltVaultItem(item: VaultItemRecord) {
+        // Rebuilt items never inherit source delete authorization.
+        val sanitized = item.copy(
+            status = "COMMITTED",
+            sourceUri = null,
+            sourceDeleteState = "KEPT",
+            sourceIndexState = "NOT_APPLICABLE"
+        )
+        db.insertWithOnConflict(
+            "vault_items",
+            null,
+            itemContentValues(sanitized),
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+    }
+
+    override fun updateVaultItemStatus(itemId: String, status: String) {
+        val values = ContentValues().apply { put("status", status) }
+        db.update("vault_items", values, "id = ?", arrayOf(itemId))
+    }
+
+    override fun updateVaultItemDeleteState(itemId: String, deleteState: String, indexState: String) {
+        val values = ContentValues().apply {
+            put("source_delete_state", deleteState)
+            put("source_index_state", indexState)
+        }
+        db.update("vault_items", values, "id = ?", arrayOf(itemId))
+    }
+
+    override fun listVaultItems(): List<VaultItemRecord> = queryItems("WHERE status = 'COMMITTED'")
+
+    override fun listAllVaultItems(): List<VaultItemRecord> = queryItems("")
+
+    override fun getVaultItem(itemId: String): VaultItemRecord? {
+        val out = queryItems("WHERE id = ? AND status = 'COMMITTED' LIMIT 1", arrayOf(itemId))
+        return out.firstOrNull()
+    }
+
+    override fun upsertDeleteRequest(request: DeleteRequestRecord) {
+        val values = ContentValues().apply {
+            put("request_id", request.requestId)
+            put("item_id", request.itemId)
+            put("source_uri", request.sourceUri)
+            put("state", request.state)
+            put("delete_outcome", request.deleteOutcome)
+            put("index_outcome", request.indexOutcome)
+            put("reason", request.reason)
+            put("updated_at", request.updatedAt)
+        }
+        db.insertWithOnConflict("delete_requests", null, values, SQLiteDatabase.CONFLICT_REPLACE)
+    }
+
+    override fun getDeleteRequest(requestId: String): DeleteRequestRecord? {
+        db.rawQuery(
+            """
+            SELECT request_id, item_id, source_uri, state, delete_outcome, index_outcome, reason, updated_at
+            FROM delete_requests
+            WHERE request_id = ?
+            LIMIT 1
+            """.trimIndent(),
+            arrayOf(requestId)
+        ).use { cursor ->
+            return if (cursor.moveToFirst()) readDeleteRow(cursor) else null
+        }
+    }
+
+    override fun listPendingDeleteRequests(): List<DeleteRequestRecord> {
+        val out = mutableListOf<DeleteRequestRecord>()
+        db.rawQuery(
+            """
+            SELECT request_id, item_id, source_uri, state, delete_outcome, index_outcome, reason, updated_at
+            FROM delete_requests
+            WHERE state IN ('DELETE_UNKNOWN', 'DELETE_PENDING')
+            ORDER BY updated_at ASC
+            """.trimIndent(),
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) out.add(readDeleteRow(cursor))
+        }
+        return out
+    }
+
+    private fun queryItems(whereClause: String, args: Array<String>? = null): List<VaultItemRecord> {
         val out = mutableListOf<VaultItemRecord>()
         db.rawQuery(
             """
             SELECT id, file_uuid, display_name, ext, mime, plaintext_size,
                    duration_ms, width, height, subtitle_count, has_thumbnail,
-                   sha256_hex, created_at
+                   sha256_hex, created_at, status, source_uri, source_delete_state, source_index_state
             FROM vault_items
-            WHERE status = 'COMMITTED'
+            $whereClause
             ORDER BY created_at DESC
             """.trimIndent(),
-            null
+            args
         ).use { cursor ->
-            while (cursor.moveToNext()) {
-                out.add(readItemRow(cursor))
-            }
+            while (cursor.moveToNext()) out.add(readItemRow(cursor))
         }
         return out
     }
 
-    override fun getVaultItem(itemId: String): VaultItemRecord? {
-        db.rawQuery(
-            """
-            SELECT id, file_uuid, display_name, ext, mime, plaintext_size,
-                   duration_ms, width, height, subtitle_count, has_thumbnail,
-                   sha256_hex, created_at
-            FROM vault_items
-            WHERE id = ? AND status = 'COMMITTED'
-            LIMIT 1
-            """.trimIndent(),
-            arrayOf(itemId)
-        ).use { cursor ->
-            return if (cursor.moveToFirst()) readItemRow(cursor) else null
-        }
+    private fun itemContentValues(item: VaultItemRecord): ContentValues = ContentValues().apply {
+        put("id", item.id)
+        put("file_uuid", item.fileUuid)
+        put("display_name", item.displayName)
+        put("ext", item.ext)
+        put("mime", item.mime)
+        put("status", item.status)
+        put("sha256_hex", item.sha256Hex)
+        put("plaintext_size", item.plaintextSize)
+        put("duration_ms", item.durationMs)
+        put("width", item.width)
+        put("height", item.height)
+        put("subtitle_count", item.subtitleCount)
+        put("has_thumbnail", if (item.hasThumbnail) 1 else 0)
+        put("created_at", item.createdAt)
+        put("source_uri", item.sourceUri)
+        put("source_delete_state", item.sourceDeleteState)
+        put("source_index_state", item.sourceIndexState)
     }
 
     private fun readItemRow(cursor: android.database.Cursor): VaultItemRecord = VaultItemRecord(
@@ -189,7 +321,22 @@ class SqlCipherSpaceDatabase private constructor(
         subtitleCount = cursor.getInt(9),
         hasThumbnail = cursor.getInt(10) != 0,
         sha256Hex = cursor.getString(11) ?: "",
-        createdAt = cursor.getLong(12)
+        createdAt = cursor.getLong(12),
+        status = cursor.getString(13) ?: "COMMITTED",
+        sourceUri = if (cursor.isNull(14)) null else cursor.getString(14),
+        sourceDeleteState = cursor.getString(15) ?: "KEPT",
+        sourceIndexState = cursor.getString(16) ?: "NOT_APPLICABLE"
+    )
+
+    private fun readDeleteRow(cursor: android.database.Cursor): DeleteRequestRecord = DeleteRequestRecord(
+        requestId = cursor.getString(0),
+        itemId = cursor.getString(1),
+        sourceUri = cursor.getString(2),
+        state = cursor.getString(3),
+        deleteOutcome = cursor.getString(4),
+        indexOutcome = cursor.getString(5),
+        reason = cursor.getString(6),
+        updatedAt = cursor.getLong(7)
     )
 
     override fun closeAndCheckpoint() {
@@ -281,7 +428,10 @@ class SqlCipherSpaceDatabase private constructor(
                             height INTEGER NOT NULL DEFAULT 0,
                             subtitle_count INTEGER NOT NULL DEFAULT 0,
                             has_thumbnail INTEGER NOT NULL DEFAULT 0,
-                            created_at INTEGER NOT NULL
+                            created_at INTEGER NOT NULL,
+                            source_uri TEXT,
+                            source_delete_state TEXT NOT NULL DEFAULT 'KEPT',
+                            source_index_state TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'
                         )
                         """.trimIndent()
                     )
@@ -298,27 +448,53 @@ class SqlCipherSpaceDatabase private constructor(
                         )
                         """.trimIndent()
                     )
-                    db.execSQL("PRAGMA user_version = 2")
+                    createDeleteRequestsTable(db)
+                    db.execSQL("PRAGMA user_version = 3")
                     db.setTransactionSuccessful()
                 } finally {
                     db.endTransaction()
                 }
-            } else if (version == 1) {
+            } else {
                 db.beginTransaction()
                 try {
-                    db.execSQL("ALTER TABLE vault_items ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
-                    db.execSQL("ALTER TABLE vault_items ADD COLUMN ext TEXT NOT NULL DEFAULT ''")
-                    db.execSQL("ALTER TABLE vault_items ADD COLUMN mime TEXT NOT NULL DEFAULT 'video/mp4'")
-                    db.execSQL("ALTER TABLE vault_items ADD COLUMN width INTEGER NOT NULL DEFAULT 0")
-                    db.execSQL("ALTER TABLE vault_items ADD COLUMN height INTEGER NOT NULL DEFAULT 0")
-                    db.execSQL("ALTER TABLE vault_items ADD COLUMN subtitle_count INTEGER NOT NULL DEFAULT 0")
-                    db.execSQL("ALTER TABLE vault_items ADD COLUMN has_thumbnail INTEGER NOT NULL DEFAULT 0")
-                    db.execSQL("PRAGMA user_version = 2")
+                    if (version < 2) {
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN display_name TEXT NOT NULL DEFAULT ''")
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN ext TEXT NOT NULL DEFAULT ''")
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN mime TEXT NOT NULL DEFAULT 'video/mp4'")
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN width INTEGER NOT NULL DEFAULT 0")
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN height INTEGER NOT NULL DEFAULT 0")
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN subtitle_count INTEGER NOT NULL DEFAULT 0")
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN has_thumbnail INTEGER NOT NULL DEFAULT 0")
+                    }
+                    if (version < 3) {
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN source_uri TEXT")
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN source_delete_state TEXT NOT NULL DEFAULT 'KEPT'")
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN source_index_state TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'")
+                        createDeleteRequestsTable(db)
+                    }
+                    db.execSQL("PRAGMA user_version = 3")
                     db.setTransactionSuccessful()
                 } finally {
                     db.endTransaction()
                 }
             }
+        }
+
+        private fun createDeleteRequestsTable(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS delete_requests (
+                    request_id TEXT PRIMARY KEY NOT NULL,
+                    item_id TEXT NOT NULL,
+                    source_uri TEXT NOT NULL,
+                    state TEXT NOT NULL,
+                    delete_outcome TEXT NOT NULL,
+                    index_outcome TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
         }
 
         private fun toSqlCipherRawKeyBytes(key: ByteArray): ByteArray {

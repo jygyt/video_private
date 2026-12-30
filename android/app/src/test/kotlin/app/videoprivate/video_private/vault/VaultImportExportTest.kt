@@ -85,10 +85,32 @@ private class InMemoryVaultSpaceDb : VaultSpaceDatabase {
         jobs[jobId] = state
     }
 
+    override fun listPendingImportJobs(): List<ImportJobRecord> {
+        check(!closed)
+        return emptyList()
+    }
+
     override fun commitVaultItem(jobId: String, item: VaultItemRecord) {
         check(!closed)
         items[item.id] = item
         jobs[jobId] = "COMMITTED"
+    }
+
+    override fun upsertRebuiltVaultItem(item: VaultItemRecord) {
+        check(!closed)
+        items[item.id] = item
+    }
+
+    override fun updateVaultItemStatus(itemId: String, status: String) {
+        check(!closed)
+        items[itemId]?.let { items[itemId] = it.copy(status = status) }
+    }
+
+    override fun updateVaultItemDeleteState(itemId: String, deleteState: String, indexState: String) {
+        check(!closed)
+        items[itemId]?.let {
+            items[itemId] = it.copy(sourceDeleteState = deleteState, sourceIndexState = indexState)
+        }
     }
 
     override fun listVaultItems(): List<VaultItemRecord> {
@@ -96,9 +118,28 @@ private class InMemoryVaultSpaceDb : VaultSpaceDatabase {
         return items.values.toList().reversed()
     }
 
+    override fun listAllVaultItems(): List<VaultItemRecord> {
+        check(!closed)
+        return items.values.toList().reversed()
+    }
+
     override fun getVaultItem(itemId: String): VaultItemRecord? {
         check(!closed)
         return items[itemId]
+    }
+
+    override fun upsertDeleteRequest(request: DeleteRequestRecord) {
+        check(!closed)
+    }
+
+    override fun getDeleteRequest(requestId: String): DeleteRequestRecord? {
+        check(!closed)
+        return null
+    }
+
+    override fun listPendingDeleteRequests(): List<DeleteRequestRecord> {
+        check(!closed)
+        return emptyList()
     }
 
     override fun closeAndCheckpoint() {

@@ -67,6 +67,10 @@ class VaultItem {
     required this.subtitleCount,
     required this.hasThumbnail,
     required this.createdAt,
+    this.status = 'COMMITTED',
+    this.canDeleteOriginal = false,
+    this.sourceDeleteState = 'KEPT',
+    this.sourceIndexState = 'NOT_APPLICABLE',
   });
 
   final String id;
@@ -80,6 +84,18 @@ class VaultItem {
   final int subtitleCount;
   final bool hasThumbnail;
   final int createdAt;
+  final String status;
+  final bool canDeleteOriginal;
+  final String sourceDeleteState;
+  final String sourceIndexState;
+
+  String get sourceStatusLabel => switch (sourceDeleteState) {
+    'DELETED' =>
+      sourceIndexState == 'SYNCED' ? '原片已删除（索引已同步）' : '原片已删除',
+    'UNKNOWN' => '删除结果待核对',
+    'NOT_SUPPORTED' => '仅复制（来源不支持删原片）',
+    _ => '原片已保留',
+  };
 
   String get details => [
     if (ext.isNotEmpty && ext.length <= 6) ext.toUpperCase(),
@@ -88,7 +104,31 @@ class VaultItem {
           ? '${(size / (1 << 30)).toStringAsFixed(2)} GB'
           : '${(size / (1 << 20)).toStringAsFixed(1)} MB',
     if (subtitleCount > 0) '$subtitleCount 条字幕',
+    sourceStatusLabel,
   ].join('   ·   ');
+
+  VaultItem copyWith({
+    String? status,
+    bool? canDeleteOriginal,
+    String? sourceDeleteState,
+    String? sourceIndexState,
+  }) => VaultItem(
+    id: id,
+    name: name,
+    ext: ext,
+    mime: mime,
+    size: size,
+    durationMs: durationMs,
+    width: width,
+    height: height,
+    subtitleCount: subtitleCount,
+    hasThumbnail: hasThumbnail,
+    createdAt: createdAt,
+    status: status ?? this.status,
+    canDeleteOriginal: canDeleteOriginal ?? this.canDeleteOriginal,
+    sourceDeleteState: sourceDeleteState ?? this.sourceDeleteState,
+    sourceIndexState: sourceIndexState ?? this.sourceIndexState,
+  );
 
   factory VaultItem.fromMap(Map<Object?, Object?> map) => VaultItem(
     id: (map['id'] as String?) ?? '',
@@ -102,7 +142,64 @@ class VaultItem {
     subtitleCount: (map['subtitleCount'] as num?)?.toInt() ?? 0,
     hasThumbnail: (map['hasThumbnail'] as bool?) ?? false,
     createdAt: (map['createdAt'] as num?)?.toInt() ?? 0,
+    status: (map['status'] as String?) ?? 'COMMITTED',
+    canDeleteOriginal: (map['canDeleteOriginal'] as bool?) ?? false,
+    sourceDeleteState: (map['sourceDeleteState'] as String?) ?? 'KEPT',
+    sourceIndexState: (map['sourceIndexState'] as String?) ?? 'NOT_APPLICABLE',
   );
+}
+
+class VaultHealthReport {
+  const VaultHealthReport({
+    required this.healthyCount,
+    required this.rebuiltCount,
+    required this.missingCount,
+    required this.corruptedCount,
+    required this.tempCleanedCount,
+    required this.pendingDeleteCount,
+  });
+
+  final int healthyCount;
+  final int rebuiltCount;
+  final int missingCount;
+  final int corruptedCount;
+  final int tempCleanedCount;
+  final int pendingDeleteCount;
+
+  factory VaultHealthReport.fromMap(Map<Object?, Object?> map) =>
+      VaultHealthReport(
+        healthyCount: (map['healthyCount'] as num?)?.toInt() ?? 0,
+        rebuiltCount: (map['rebuiltCount'] as num?)?.toInt() ?? 0,
+        missingCount: (map['missingCount'] as num?)?.toInt() ?? 0,
+        corruptedCount: (map['corruptedCount'] as num?)?.toInt() ?? 0,
+        tempCleanedCount: (map['tempCleanedCount'] as num?)?.toInt() ?? 0,
+        pendingDeleteCount: (map['pendingDeleteCount'] as num?)?.toInt() ?? 0,
+      );
+}
+
+class VaultDeleteOutcome {
+  const VaultDeleteOutcome({
+    required this.itemId,
+    required this.requestId,
+    required this.deleteStatus,
+    required this.indexStatus,
+    required this.reason,
+  });
+
+  final String itemId;
+  final String? requestId;
+  final String deleteStatus;
+  final String indexStatus;
+  final String reason;
+
+  factory VaultDeleteOutcome.fromMap(Map<Object?, Object?> map) =>
+      VaultDeleteOutcome(
+        itemId: (map['itemId'] as String?) ?? '',
+        requestId: map['requestId'] as String?,
+        deleteStatus: (map['deleteStatus'] as String?) ?? 'UNKNOWN',
+        indexStatus: (map['indexStatus'] as String?) ?? 'NOT_APPLICABLE',
+        reason: (map['reason'] as String?) ?? '',
+      );
 }
 
 class VaultSubtitleRef {
@@ -245,6 +342,14 @@ abstract class VaultService {
     required String sessionId,
     required String itemId,
   });
+  Future<VaultHealthReport> runHealthCheckAndRebuild(String sessionId);
+  Future<VaultDeleteOutcome> deleteOriginalVerified({
+    required String sessionId,
+    required String itemId,
+  });
+  Future<List<VaultDeleteOutcome>> reconcilePendingDeleteRequests(
+    String sessionId,
+  );
 }
 
 class MethodChannelVaultService implements VaultService {
@@ -411,6 +516,40 @@ class MethodChannelVaultService implements VaultService {
       {'sessionId': sessionId, 'itemId': itemId},
     );
     return map == null ? null : VaultExportResult.fromMap(map);
+  }
+
+  @override
+  Future<VaultHealthReport> runHealthCheckAndRebuild(String sessionId) async {
+    final map = await _call<Map<Object?, Object?>>(
+      'runHealthCheckAndRebuild',
+      {'sessionId': sessionId},
+    );
+    return VaultHealthReport.fromMap(map);
+  }
+
+  @override
+  Future<VaultDeleteOutcome> deleteOriginalVerified({
+    required String sessionId,
+    required String itemId,
+  }) async {
+    final map = await _call<Map<Object?, Object?>>('deleteOriginalVerified', {
+      'sessionId': sessionId,
+      'itemId': itemId,
+    });
+    return VaultDeleteOutcome.fromMap(map);
+  }
+
+  @override
+  Future<List<VaultDeleteOutcome>> reconcilePendingDeleteRequests(
+    String sessionId,
+  ) async {
+    final rows = await _call<List<Object?>>('reconcilePendingDeleteRequests', {
+      'sessionId': sessionId,
+    });
+    return [
+      for (final row in rows)
+        if (row is Map<Object?, Object?>) VaultDeleteOutcome.fromMap(row),
+    ];
   }
 }
 

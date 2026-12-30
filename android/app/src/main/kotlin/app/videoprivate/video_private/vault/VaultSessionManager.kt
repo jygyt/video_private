@@ -243,10 +243,9 @@ class VaultSessionManager(
     }
 
     /**
-     * Phase 1C copy-only import: streams encryption to an exclusive temp file inside the
-     * internal space directory, performs full readback verification, atomically promotes
-     * to <uuid>.vpriv, commits SQLCipher index, and re-opens the committed file to verify.
-     * Never deletes or modifies the original source file.
+     * Copy-only encrypted import: writes exclusive temp file inside internal space dir,
+     * runs full readback verification, atomically renames to <uuid>.vpriv, commits SQLCipher
+     * index, and re-opens committed file to confirm readability. Original file is kept untouched.
      */
     fun importCopyOnly(
         sessionId: String,
@@ -254,6 +253,7 @@ class VaultSessionManager(
         metadata: VprivWriteMeta,
         thumbnailBytes: ByteArray? = null,
         subtitles: List<VprivSubtitleInput> = emptyList(),
+        sourceUri: String? = null,
         cancelled: AtomicBoolean? = null
     ): VaultItemRecord {
         val jobId = UUID.randomUUID().toString()
@@ -294,7 +294,6 @@ class VaultSessionManager(
                 )
             }
 
-            // Full readback verification of header, thumbnail, subtitles, and every video chunk.
             val verified = VprivVerifier.verifyFullReadback(tmpFile, vmkCopy, writeResult, opCancel)
             if (opCancel.get()) throw VprivFormatException("Import cancelled")
 
@@ -333,14 +332,17 @@ class VaultSessionManager(
                 subtitleCount = verified.metadata.subtitles.size,
                 hasThumbnail = verified.thumbnailSha256Hex != null,
                 sha256Hex = verified.videoSha256Hex,
-                createdAt = System.currentTimeMillis()
+                createdAt = System.currentTimeMillis(),
+                status = "COMMITTED",
+                sourceUri = sourceUri,
+                sourceDeleteState = "KEPT",
+                sourceIndexState = "NOT_APPLICABLE"
             )
             synchronized(lock) {
                 val session = requireSessionLocked(sessionId)
                 session.database.commitVaultItem(jobId, record)
             }
 
-            // Final post-commit open check.
             VprivReader.open(finalFile, vmkCopy).use { reader ->
                 if (reader.plaintextSize != record.plaintextSize) {
                     throw VprivFormatException("Post-commit length check failed")
@@ -364,6 +366,375 @@ class VaultSessionManager(
                 active?.activeCancels?.remove(opCancel)
             }
         }
+    }
+
+    /**
+     * Phase 1D R01/R02: Recovers interrupted jobs, audits committed items against disk,
+     * cleans incomplete job temp files, rebuilds index for valid orphan .vpriv files
+     * (never inheriting source delete authorization), and preserves corrupted files untouched.
+     */
+    fun runHealthCheckAndRebuild(sessionId: String): HealthReport {
+        val spaceDir: File
+        val vmkCopy: ByteArray
+        val pendingJobs: List<ImportJobRecord>
+        val existingItems: List<VaultItemRecord>
+        val pendingDeletes: Int
+        synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            spaceDir = session.spaceDir
+            vmkCopy = session.vmk.copyOf()
+            pendingJobs = session.database.listPendingImportJobs()
+            existingItems = session.database.listAllVaultItems()
+            pendingDeletes = session.database.listPendingDeleteRequests().size
+        }
+
+        var tempCleaned = 0
+        var healthy = 0
+        var rebuilt = 0
+        var missing = 0
+        var corrupted = 0
+
+        try {
+            // 1. Clean incomplete job temp leftovers (never touching unknown or committed files).
+            for (job in pendingJobs) {
+                val tmp = File(spaceDir, "${job.targetUuid}.vpriv.tmp")
+                val finalFile = File(spaceDir, "${job.targetUuid}.vpriv")
+                if (tmp.exists() && !finalFile.exists()) {
+                    val tmpValid = runCatching {
+                        VprivVerifier.verifyFullReadback(tmp, vmkCopy)
+                    }.getOrNull()
+                    if (tmpValid != null && job.state == "COMMITTING") {
+                        runCatching {
+                            Files.move(tmp.toPath(), finalFile.toPath(), StandardCopyOption.ATOMIC_MOVE)
+                        }.onFailure {
+                            runCatching { Files.move(tmp.toPath(), finalFile.toPath()) }
+                        }
+                        syncDirectory(spaceDir)
+                    } else if (tmp.delete()) {
+                        tempCleaned++
+                        synchronized(lock) {
+                            val session = requireSessionLocked(sessionId)
+                            session.database.upsertImportJob(job.jobId, job.targetUuid, "FAILED", null, null)
+                        }
+                    }
+                }
+            }
+
+            // 2. Verify all tracked DB items against disk.
+            val knownUuids = mutableSetOf<String>()
+            for (item in existingItems) {
+                knownUuids.add(item.fileUuid)
+                if (item.status != "COMMITTED") continue
+                val file = File(spaceDir, "${item.fileUuid}.vpriv")
+                if (!file.isFile) {
+                    missing++
+                    synchronized(lock) {
+                        val session = requireSessionLocked(sessionId)
+                        session.database.updateVaultItemStatus(item.id, "MISSING")
+                    }
+                    continue
+                }
+                val verified = runCatching {
+                    VprivVerifier.verifyFullReadback(file, vmkCopy)
+                }.getOrNull()
+                if (verified == null ||
+                    verified.plaintextSize != item.plaintextSize ||
+                    (item.sha256Hex.isNotEmpty() && verified.videoSha256Hex != item.sha256Hex)
+                ) {
+                    corrupted++
+                    synchronized(lock) {
+                        val session = requireSessionLocked(sessionId)
+                        session.database.updateVaultItemStatus(item.id, "CORRUPTED")
+                    }
+                } else {
+                    healthy++
+                }
+            }
+
+            // 3. Scan disk for orphan .vpriv files (DB lost / crash before DB commit).
+            val diskVprivFiles = spaceDir.listFiles { f ->
+                f.isFile && f.name.endsWith(".vpriv")
+            }.orEmpty()
+            for (file in diskVprivFiles) {
+                val uuid = file.name.removeSuffix(".vpriv")
+                if (uuid in knownUuids) continue
+                val verified = runCatching {
+                    VprivVerifier.verifyFullReadback(file, vmkCopy)
+                }.getOrNull()
+                if (verified == null) {
+                    // Corrupted or wrong-space file: preserve untouched on disk!
+                    corrupted++
+                    continue
+                }
+                val rebuiltItem = VaultItemRecord(
+                    id = UUID.randomUUID().toString(),
+                    fileUuid = uuid,
+                    displayName = verified.metadata.originalName,
+                    ext = verified.metadata.ext,
+                    mime = verified.metadata.mime,
+                    plaintextSize = verified.plaintextSize,
+                    durationMs = verified.metadata.durationMs,
+                    width = verified.metadata.width,
+                    height = verified.metadata.height,
+                    subtitleCount = verified.metadata.subtitles.size,
+                    hasThumbnail = verified.thumbnailSha256Hex != null,
+                    sha256Hex = verified.videoSha256Hex,
+                    createdAt = file.lastModified().takeIf { it > 0L } ?: System.currentTimeMillis(),
+                    status = "COMMITTED",
+                    sourceUri = null,
+                    sourceDeleteState = "KEPT",
+                    sourceIndexState = "NOT_APPLICABLE"
+                )
+                synchronized(lock) {
+                    val session = requireSessionLocked(sessionId)
+                    session.database.upsertRebuiltVaultItem(rebuiltItem)
+                    for (job in pendingJobs) {
+                        if (job.targetUuid == uuid) {
+                            session.database.upsertImportJob(
+                                job.jobId,
+                                uuid,
+                                "COMMITTED",
+                                verified.videoSha256Hex,
+                                verified.plaintextSize
+                            )
+                        }
+                    }
+                }
+                rebuilt++
+            }
+
+            return HealthReport(
+                healthyCount = healthy,
+                rebuiltCount = rebuilt,
+                missingCount = missing,
+                corruptedCount = corrupted,
+                tempCleanedCount = tempCleaned,
+                pendingDeleteCount = pendingDeletes
+            )
+        } finally {
+            VaultCrypto.wipe(vmkCopy)
+        }
+    }
+
+    /**
+     * Phase 1D D01-D04 & R03: Permanently deletes the verified original source file ONLY after:
+     * 1) Full readback re-verification of the committed .vpriv copy in the vault;
+     * 2) Full source byte-length & SHA-256 verification against the committed benchmark;
+     * 3) Durable persistence of DELETE_UNKNOWN request before invoking the OS delete API once;
+     * 4) Independent post-delete existence & MediaStore index verification.
+     */
+    fun deleteOriginalVerified(
+        sessionId: String,
+        itemId: String,
+        accessor: SourceFileAccessor
+    ): DeleteOutcome {
+        val item: VaultItemRecord
+        val vprivFile: File
+        val vmkCopy: ByteArray
+        synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            item = session.database.getVaultItem(itemId)
+                ?: return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "item_not_committed")
+            vprivFile = File(session.spaceDir, "${item.fileUuid}.vpriv")
+            vmkCopy = session.vmk.copyOf()
+        }
+
+        try {
+            val sourceUri = item.sourceUri
+            if (sourceUri.isNullOrBlank() || item.sha256Hex.isEmpty()) {
+                return DeleteOutcome(itemId, null, DeleteStatus.NOT_SUPPORTED, MediaIndexStatus.NOT_APPLICABLE, "no_source_ref")
+            }
+            if (item.sourceDeleteState == "DELETED") {
+                return DeleteOutcome(itemId, null, DeleteStatus.DELETED, MediaIndexStatus.SYNCED, "already_deleted")
+            }
+
+            // Step 1 (D03): Full readback verification of the committed vault copy.
+            val vaultVerified = runCatching {
+                VprivVerifier.verifyFullReadback(vprivFile, vmkCopy)
+            }.getOrNull()
+            if (vaultVerified == null ||
+                vaultVerified.plaintextSize != item.plaintextSize ||
+                vaultVerified.videoSha256Hex != item.sha256Hex
+            ) {
+                return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "vault_copy_invalid")
+            }
+
+            // Step 2 (D01, D02): Inspect source capability and recompute full source SHA-256.
+            val probe = accessor.inspect(sourceUri)
+            if (probe == null || !probe.exists) {
+                return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "source_unreadable")
+            }
+            if (!probe.supportsDirectDelete && !probe.isMediaStoreUri) {
+                synchronized(lock) {
+                    val session = requireSessionLocked(sessionId)
+                    session.database.updateVaultItemDeleteState(itemId, "NOT_SUPPORTED", "NOT_APPLICABLE")
+                }
+                return DeleteOutcome(itemId, null, DeleteStatus.NOT_SUPPORTED, MediaIndexStatus.NOT_APPLICABLE, "source_not_deletable")
+            }
+            if (probe.size != null && probe.size != item.plaintextSize) {
+                return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "source_mismatch")
+            }
+            val sourceStream = accessor.openInputStream(sourceUri)
+                ?: return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "source_unreadable")
+            val (actualLen, actualSha) = try {
+                hashStream(sourceStream)
+            } catch (_: Exception) {
+                return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "source_unreadable")
+            }
+            if (actualLen != item.plaintextSize || actualSha != item.sha256Hex) {
+                return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "source_mismatch")
+            }
+
+            // Step 3 (R03): Persist DELETE_UNKNOWN BEFORE invoking the permanent delete API once.
+            val requestId = UUID.randomUUID().toString()
+            val pendingReq = DeleteRequestRecord(
+                requestId = requestId,
+                itemId = itemId,
+                sourceUri = sourceUri,
+                state = "DELETE_UNKNOWN",
+                deleteOutcome = DeleteStatus.UNKNOWN.name,
+                indexOutcome = MediaIndexStatus.PENDING.name,
+                reason = "delete_in_flight",
+                updatedAt = System.currentTimeMillis()
+            )
+            synchronized(lock) {
+                val session = requireSessionLocked(sessionId)
+                session.database.upsertDeleteRequest(pendingReq)
+                session.database.updateVaultItemDeleteState(itemId, "UNKNOWN", "PENDING")
+            }
+
+            val execution = try {
+                accessor.executePermanentDelete(sourceUri)
+            } catch (_: Exception) {
+                // Leave DELETE_UNKNOWN persisted for query-only reconciliation after recovery.
+                return DeleteOutcome(itemId, requestId, DeleteStatus.UNKNOWN, MediaIndexStatus.PENDING, "execution_unknown")
+            }
+
+            return finalizeDeleteExecution(
+                sessionId = sessionId,
+                request = pendingReq,
+                execution = execution,
+                isMediaStore = probe.isMediaStoreUri,
+                accessor = accessor
+            )
+        } finally {
+            VaultCrypto.wipe(vmkCopy)
+        }
+    }
+
+    /**
+     * Phase 1D R03: Query-only reconciliation for pending DELETE_UNKNOWN requests.
+     * Never issues another delete call.
+     */
+    fun reconcilePendingDeleteRequests(
+        sessionId: String,
+        accessor: SourceFileAccessor
+    ): List<DeleteOutcome> {
+        val pending: List<DeleteRequestRecord>
+        synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            pending = session.database.listPendingDeleteRequests()
+        }
+        val outcomes = mutableListOf<DeleteOutcome>()
+        for (req in pending) {
+            val existence = accessor.queryExists(req.sourceUri)
+            val isMediaStore = req.sourceUri.startsWith("content://media/")
+            val indexState = when {
+                !isMediaStore -> MediaIndexStatus.UNVERIFIABLE
+                else -> when (accessor.queryMediaIndexExists(req.sourceUri)) {
+                    SourceExistence.GONE -> MediaIndexStatus.SYNCED
+                    SourceExistence.EXISTS -> MediaIndexStatus.PENDING
+                    SourceExistence.UNKNOWN -> MediaIndexStatus.UNVERIFIABLE
+                }
+            }
+            val (delStatus, reqState, reason) = when (existence) {
+                SourceExistence.GONE -> Triple(DeleteStatus.DELETED, "COMPLETED", "reconciled_deleted")
+                SourceExistence.EXISTS -> Triple(DeleteStatus.KEPT, "COMPLETED", "reconciled_kept")
+                SourceExistence.UNKNOWN -> Triple(DeleteStatus.UNKNOWN, "DELETE_UNKNOWN", "reconciled_unknown")
+            }
+            synchronized(lock) {
+                val session = requireSessionLocked(sessionId)
+                session.database.upsertDeleteRequest(
+                    req.copy(
+                        state = reqState,
+                        deleteOutcome = delStatus.name,
+                        indexOutcome = indexState.name,
+                        reason = reason,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                session.database.updateVaultItemDeleteState(req.itemId, delStatus.name, indexState.name)
+            }
+            outcomes.add(DeleteOutcome(req.itemId, req.requestId, delStatus, indexState, reason))
+        }
+        return outcomes
+    }
+
+    private fun finalizeDeleteExecution(
+        sessionId: String,
+        request: DeleteRequestRecord,
+        execution: NativeDeleteExecution,
+        isMediaStore: Boolean,
+        accessor: SourceFileAccessor
+    ): DeleteOutcome {
+        val (delStatus, indexStatus, reqState, reason) = when (execution) {
+            NativeDeleteExecution.USER_CANCELLED ->
+                Quad(DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "COMPLETED", "user_cancelled")
+            NativeDeleteExecution.NOT_SUPPORTED ->
+                Quad(DeleteStatus.NOT_SUPPORTED, MediaIndexStatus.NOT_APPLICABLE, "COMPLETED", "source_not_deletable")
+            NativeDeleteExecution.FAILED ->
+                Quad(DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "COMPLETED", "delete_failed")
+            NativeDeleteExecution.EXECUTED -> {
+                val fileState = accessor.queryExists(request.sourceUri)
+                val idxState = if (!isMediaStore) {
+                    MediaIndexStatus.UNVERIFIABLE
+                } else {
+                    when (accessor.queryMediaIndexExists(request.sourceUri)) {
+                        SourceExistence.GONE -> MediaIndexStatus.SYNCED
+                        SourceExistence.EXISTS -> MediaIndexStatus.PENDING
+                        SourceExistence.UNKNOWN -> MediaIndexStatus.UNVERIFIABLE
+                    }
+                }
+                when (fileState) {
+                    SourceExistence.GONE -> Quad(DeleteStatus.DELETED, idxState, "COMPLETED", "deleted_verified")
+                    SourceExistence.EXISTS -> Quad(DeleteStatus.KEPT, idxState, "COMPLETED", "still_exists_after_delete")
+                    SourceExistence.UNKNOWN -> Quad(DeleteStatus.UNKNOWN, idxState, "DELETE_UNKNOWN", "post_delete_unverified")
+                }
+            }
+        }
+        synchronized(lock) {
+            val session = active
+            if (session != null && session.sessionId == sessionId) {
+                session.database.upsertDeleteRequest(
+                    request.copy(
+                        state = reqState,
+                        deleteOutcome = delStatus.name,
+                        indexOutcome = indexStatus.name,
+                        reason = reason,
+                        updatedAt = System.currentTimeMillis()
+                    )
+                )
+                session.database.updateVaultItemDeleteState(request.itemId, delStatus.name, indexStatus.name)
+            }
+        }
+        return DeleteOutcome(request.itemId, request.requestId, delStatus, indexStatus, reason)
+    }
+
+    private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
+
+    private fun hashStream(input: InputStream): Pair<Long, String> {
+        val digest = MessageDigest.getInstance("SHA-256")
+        val buf = ByteArray(VprivFormat.DEFAULT_CHUNK_SIZE)
+        var total = 0L
+        input.use { stream ->
+            while (true) {
+                val n = stream.read(buf)
+                if (n < 0) break
+                digest.update(buf, 0, n)
+                total += n.toLong()
+            }
+        }
+        return total to VprivFormat.toHex(digest.digest())
     }
 
     fun listVaultItems(sessionId: String): List<VaultItemRecord> = synchronized(lock) {
@@ -478,11 +849,6 @@ class VaultSessionManager(
         }
     }
 
-    /**
-     * Streams decrypted plaintext bytes directly to the user-selected destination without
-     * staging any intermediate plaintext file on disk. Verifies exported SHA-256 and, when
-     * destination supports readback, re-reads destination to confirm byte-for-byte match.
-     */
     fun exportDecrypted(
         sessionId: String,
         itemId: String,

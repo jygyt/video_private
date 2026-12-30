@@ -27,7 +27,20 @@ class FakeVaultService implements VaultService {
   int lockCalls = 0;
   int importCalls = 0;
   int exportCalls = 0;
+  int healthCheckCalls = 0;
+  int deleteOriginalCalls = 0;
+  int reconcileCalls = 0;
   VaultItem? nextImportedItem;
+  VaultHealthReport nextHealthReport = const VaultHealthReport(
+    healthyCount: 0,
+    rebuiltCount: 0,
+    missingCount: 0,
+    corruptedCount: 0,
+    tempCleanedCount: 0,
+    pendingDeleteCount: 0,
+  );
+  VaultDeleteOutcome? nextDeleteOutcome;
+  List<VaultDeleteOutcome> nextReconcileOutcomes = const [];
   final List<VaultItem> vaultItems = [];
   final Map<String, Uint8List> thumbnails = {};
   final List<String> revokedStreams = [];
@@ -206,6 +219,55 @@ class FakeVaultService implements VaultService {
     exportCalls++;
     final item = vaultItems.firstWhere((e) => e.id == itemId);
     return VaultExportResult(exportedSize: item.size, readbackVerified: true);
+  }
+
+  @override
+  Future<VaultHealthReport> runHealthCheckAndRebuild(String sessionId) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    healthCheckCalls++;
+    return nextHealthReport;
+  }
+
+  @override
+  Future<VaultDeleteOutcome> deleteOriginalVerified({
+    required String sessionId,
+    required String itemId,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    deleteOriginalCalls++;
+    final outcome =
+        nextDeleteOutcome ??
+        VaultDeleteOutcome(
+          itemId: itemId,
+          requestId: 'req-$itemId',
+          deleteStatus: 'DELETED',
+          indexStatus: 'SYNCED',
+          reason: 'deleted_verified',
+        );
+    final idx = vaultItems.indexWhere((e) => e.id == itemId);
+    if (idx >= 0) {
+      vaultItems[idx] = vaultItems[idx].copyWith(
+        sourceDeleteState: outcome.deleteStatus,
+        sourceIndexState: outcome.indexStatus,
+        canDeleteOriginal: outcome.deleteStatus == 'KEPT',
+      );
+    }
+    return outcome;
+  }
+
+  @override
+  Future<List<VaultDeleteOutcome>> reconcilePendingDeleteRequests(
+    String sessionId,
+  ) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    reconcileCalls++;
+    return nextReconcileOutcomes;
   }
 }
 

@@ -83,7 +83,24 @@ private class FakeSpaceDatabase(
         check(!closedAndCheckpointed) { "Database already closed" }
     }
 
+    override fun listPendingImportJobs(): List<ImportJobRecord> {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return emptyList()
+    }
+
     override fun commitVaultItem(jobId: String, item: VaultItemRecord) {
+        check(!closedAndCheckpointed) { "Database already closed" }
+    }
+
+    override fun upsertRebuiltVaultItem(item: VaultItemRecord) {
+        check(!closedAndCheckpointed) { "Database already closed" }
+    }
+
+    override fun updateVaultItemStatus(itemId: String, status: String) {
+        check(!closedAndCheckpointed) { "Database already closed" }
+    }
+
+    override fun updateVaultItemDeleteState(itemId: String, deleteState: String, indexState: String) {
         check(!closedAndCheckpointed) { "Database already closed" }
     }
 
@@ -92,9 +109,28 @@ private class FakeSpaceDatabase(
         return emptyList()
     }
 
+    override fun listAllVaultItems(): List<VaultItemRecord> {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return emptyList()
+    }
+
     override fun getVaultItem(itemId: String): VaultItemRecord? {
         check(!closedAndCheckpointed) { "Database already closed" }
         return null
+    }
+
+    override fun upsertDeleteRequest(request: DeleteRequestRecord) {
+        check(!closedAndCheckpointed) { "Database already closed" }
+    }
+
+    override fun getDeleteRequest(requestId: String): DeleteRequestRecord? {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return null
+    }
+
+    override fun listPendingDeleteRequests(): List<DeleteRequestRecord> {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return emptyList()
     }
 
     override fun closeAndCheckpoint() {

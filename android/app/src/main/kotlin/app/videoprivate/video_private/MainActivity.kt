@@ -5,6 +5,7 @@ import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.content.IntentSender
 import android.graphics.Bitmap
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -13,6 +14,7 @@ import android.os.Bundle
 import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.view.WindowManager
+import app.videoprivate.video_private.vault.AndroidSourceFileAccessor
 import app.videoprivate.video_private.vault.InvalidCurrentPasswordException
 import app.videoprivate.video_private.vault.UnlockOutcomeKind
 import app.videoprivate.video_private.vault.VaultSessionManager
@@ -22,15 +24,21 @@ import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodCall
 import io.flutter.plugin.common.MethodChannel
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 
 class MainActivity : FlutterActivity() {
     private var pendingPick: MethodChannel.Result? = null
     private var pendingVaultImport: PendingImportRequest? = null
     private var pendingVaultExport: PendingExportRequest? = null
+    private var pendingDeleteLatch: CountDownLatch? = null
+    private val pendingDeleteApproved = AtomicBoolean(false)
     private val worker = Executors.newSingleThreadExecutor()
     private val vaultWorker = Executors.newFixedThreadPool(4)
     private lateinit var vaultManager: VaultSessionManager
+    private lateinit var sourceAccessor: AndroidSourceFileAccessor
     private var vaultEventsChannel: MethodChannel? = null
     private var screenReceiverRegistered = false
 
@@ -60,6 +68,7 @@ class MainActivity : FlutterActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
         vaultManager = VaultSessionManager(noBackupFilesDir)
+        sourceAccessor = AndroidSourceFileAccessor(this, ::launchDeleteIntentSenderAndAwait)
         super.onCreate(savedInstanceState)
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -123,7 +132,11 @@ class MainActivity : FlutterActivity() {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = if (all) "*/*" else "video/*"
                     putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    addFlags(
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                            Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                            Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+                    )
                 }
                 try {
                     startActivityForResult(intent, IMPORT_VAULT_VIDEO)
@@ -241,6 +254,23 @@ class MainActivity : FlutterActivity() {
                         vaultManager.closePlaybackGrant(streamId)
                         runOnUiThread { result.success(null) }
                     }
+                    "runHealthCheckAndRebuild" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val report = vaultManager.runHealthCheckAndRebuild(sessionId).toMap()
+                        runOnUiThread { result.success(report) }
+                    }
+                    "deleteOriginalVerified" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val itemId = call.argument<String>("itemId") ?: ""
+                        val outcome = vaultManager.deleteOriginalVerified(sessionId, itemId, sourceAccessor).toMap()
+                        runOnUiThread { result.success(outcome) }
+                    }
+                    "reconcilePendingDeleteRequests" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val list = vaultManager.reconcilePendingDeleteRequests(sessionId, sourceAccessor)
+                            .map { it.toMap() }
+                        runOnUiThread { result.success(list) }
+                    }
                     "saveHistory" -> {
                         val sessionId = call.argument<String>("sessionId") ?: ""
                         val keyHash = call.argument<String>("keyHash") ?: ""
@@ -282,6 +312,10 @@ class MainActivity : FlutterActivity() {
             OPEN_VIDEO -> handleOrdinaryPickResult(resultCode, data)
             IMPORT_VAULT_VIDEO -> handleVaultImportResult(resultCode, data)
             EXPORT_VAULT_VIDEO -> handleVaultExportResult(resultCode, data)
+            DELETE_CONFIRM_SENDER -> {
+                pendingDeleteApproved.set(resultCode == Activity.RESULT_OK)
+                pendingDeleteLatch?.countDown()
+            }
             else -> super.onActivityResult(requestCode, resultCode, data)
         }
     }
@@ -326,6 +360,11 @@ class MainActivity : FlutterActivity() {
             req.reply.success(null)
             return
         }
+        val takeFlags = (data?.flags ?: 0) and
+            (Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+        if (takeFlags != 0) {
+            runCatching { contentResolver.takePersistableUriPermission(uri, takeFlags) }
+        }
         vaultWorker.execute {
             try {
                 val (displayName, mime) = queryDisplayNameAndMime(uri)
@@ -346,7 +385,8 @@ class MainActivity : FlutterActivity() {
                             height = probe.height,
                             thumbnailMime = if (probe.thumbnailJpeg != null) "image/jpeg" else null
                         ),
-                        thumbnailBytes = probe.thumbnailJpeg
+                        thumbnailBytes = probe.thumbnailJpeg,
+                        sourceUri = uri.toString()
                     )
                 }
                 val map = imported.toMap()
@@ -457,10 +497,32 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun launchDeleteIntentSenderAndAwait(sender: IntentSender): Boolean {
+        val latch = CountDownLatch(1)
+        pendingDeleteApproved.set(false)
+        pendingDeleteLatch = latch
+        var launched = false
+        runOnUiThread {
+            try {
+                startIntentSenderForResult(sender, DELETE_CONFIRM_SENDER, null, 0, 0, 0)
+                launched = true
+            } catch (_: Exception) {
+                pendingDeleteApproved.set(false)
+                latch.countDown()
+            }
+        }
+        latch.await(120, TimeUnit.SECONDS)
+        if (pendingDeleteLatch === latch) pendingDeleteLatch = null
+        return launched && pendingDeleteApproved.get()
+    }
+
     override fun onDestroy() {
         pendingPick = null
         pendingVaultImport = null
         pendingVaultExport = null
+        pendingDeleteApproved.set(false)
+        pendingDeleteLatch?.countDown()
+        pendingDeleteLatch = null
         vaultEventsChannel = null
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
@@ -478,5 +540,6 @@ class MainActivity : FlutterActivity() {
         private const val OPEN_VIDEO = 5018
         private const val IMPORT_VAULT_VIDEO = 5019
         private const val EXPORT_VAULT_VIDEO = 5020
+        private const val DELETE_CONFIRM_SENDER = 5021
     }
 }
