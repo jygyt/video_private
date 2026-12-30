@@ -4,6 +4,7 @@ import android.content.Context
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.view.SurfaceView
 import android.view.View
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -41,6 +42,7 @@ private class MediaSurface(context: Context, messenger: BinaryMessenger, id: Int
     }
     private val surface = PlayerView(context).apply {
         useController = false
+        (videoSurfaceView as? SurfaceView)?.setSecure(true)
         player = exo
     }
     private var closed = false
@@ -110,14 +112,20 @@ private class MediaSurface(context: Context, messenger: BinaryMessenger, id: Int
 
     override fun onTracksChanged(tracks: Tracks) {
         // Media3 can continue with audio only when none of the video formats
-        // is supported. Do not classify disabled or encrypted tracks as unsupported.
-        val videos = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
-        if (videos.isNotEmpty() && videos.all { group ->
+        // is supported, or silently play video when none of the audio formats
+        // (e.g. DTS / TrueHD / AC-3) is supported. Do not classify disabled or
+        // encrypted tracks as unsupported.
+        fun allUnsupported(groups: List<Tracks.Group>): Boolean =
+            groups.isNotEmpty() && groups.all { group ->
                 (0 until group.length).all { i ->
                     group.getTrackSupport(i) == C.FORMAT_UNSUPPORTED_SUBTYPE ||
                         group.getTrackSupport(i) == C.FORMAT_UNSUPPORTED_TYPE
                 }
-            }) {
+            }
+
+        val videos = tracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }
+        val audios = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+        if (allUnsupported(videos) || allUnsupported(audios)) {
             exo.pause()
             channel.invokeMethod("failure", "unsupported")
             return

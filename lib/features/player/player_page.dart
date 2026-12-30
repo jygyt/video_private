@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../auth/auth_controller.dart';
 import '../library/library.dart';
 import 'engine.dart';
 
@@ -36,6 +37,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   late final Library _library;
   late VideoEngine _engine;
   bool _switching = false, _visible = true, _automatic = true, _active = true;
+  bool _wasUnlockedOnDispose = true;
   Timer? _hide;
   double? _drag;
 
@@ -124,11 +126,13 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final engine = _engine;
     engine.removeListener(_changed);
     unawaited(engine.close());
-    // Publish progress outside the route's teardown frame.
+    // Publish progress outside the route's teardown frame only if session stays unlocked.
     final library = _library;
-    Future.microtask(
-      () => library.remember(file, engine.position, engine.duration),
-    );
+    if (_wasUnlockedOnDispose) {
+      Future.microtask(
+        () => library.remember(file, engine.position, engine.duration),
+      );
+    }
     super.dispose();
   }
 
@@ -234,6 +238,12 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
 
   @override
   Widget build(BuildContext context) {
+    ref.listen<AuthState>(authProvider, (_, next) {
+      if (!next.isUnlocked) {
+        _wasUnlockedOnDispose = false;
+        unawaited(_engine.send('pause'));
+      }
+    });
     final engine = _engine;
     final total = engine.duration.inMilliseconds;
     final progress = (_drag ?? engine.position.inMilliseconds.toDouble()).clamp(

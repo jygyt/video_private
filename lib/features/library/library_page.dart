@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import '../auth/auth_controller.dart';
 import 'library.dart';
 
 class LibraryPage extends ConsumerStatefulWidget {
@@ -72,14 +73,25 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                           ),
                         ),
                         IconButton(
+                          tooltip: '安全与设置',
+                          icon: const Icon(Icons.settings_outlined),
+                          onPressed: () => context.push('/settings'),
+                        ),
+                        IconButton(
+                          tooltip: '立即锁定',
+                          icon: const Icon(Icons.lock_outline_rounded),
+                          onPressed: () =>
+                              ref.read(authProvider.notifier).lockNow(),
+                        ),
+                        IconButton(
                           tooltip: '使用说明',
                           icon: const Icon(Icons.info_outline_rounded),
                           onPressed: () => showDialog<void>(
                             context: context,
                             builder: (context) => AlertDialog(
-                              title: const Text('本地播放预览版'),
+                              title: const Text('单空间隐私与本地播放'),
                               content: const Text(
-                                '只读取你选中的文件，不会移动、加密或删除原片。列表和进度仅在本次运行期间保留。\n\n当前版本不含私密库，请勿将它用作视频备份。',
+                                '当前版本已完成本地离线登录、SQLCipher 加密空间基座、自动锁定与窗口/视频层防截屏保护。\n\n普通播放仅读取所选文件，不会更改或删除原片；.vpriv 加密入库与原片安全删除将在下一阶段交付。',
                               ),
                               actions: [
                                 TextButton(

@@ -1,33 +1,86 @@
+import 'dart:async';
+
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
+import 'features/auth/auth_controller.dart';
+import 'features/auth/auth_gate_page.dart';
 import 'features/library/library.dart';
 import 'features/library/library_page.dart';
 import 'features/player/player_page.dart';
+import 'features/settings/settings_page.dart';
 
 void main() => runApp(const ProviderScope(child: VideoPrivate()));
 
+class _AuthRouterRefresh extends ChangeNotifier {
+  void trigger() => notifyListeners();
+}
+
 final _router = Provider((ref) {
+  final refresh = _AuthRouterRefresh();
+  ref.listen<AuthState>(authProvider, (_, _) => refresh.trigger());
   final router = GoRouter(
+    initialLocation: '/auth',
+    refreshListenable: refresh,
+    redirect: (_, state) {
+      final auth = ref.read(authProvider);
+      final onAuth = state.matchedLocation == '/auth';
+      if (!auth.isUnlocked) return onAuth ? null : '/auth';
+      if (onAuth) return '/';
+      if (state.matchedLocation == '/play' && state.extra is! LocalVideo) {
+        return '/';
+      }
+      return null;
+    },
     routes: [
+      GoRoute(path: '/auth', builder: (_, _) => const AuthGatePage()),
       GoRoute(path: '/', builder: (_, _) => const LibraryPage()),
+      GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
       GoRoute(
         path: '/play',
-        redirect: (_, state) => state.extra is LocalVideo ? null : '/',
         builder: (_, state) => PlayerPage(file: state.extra! as LocalVideo),
       ),
     ],
   );
-  ref.onDispose(router.dispose);
+  ref.onDispose(() {
+    router.dispose();
+    refresh.dispose();
+  });
   return router;
 });
 
-class VideoPrivate extends ConsumerWidget {
+class VideoPrivate extends ConsumerStatefulWidget {
   const VideoPrivate({super.key});
+
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<VideoPrivate> createState() => _VideoPrivateState();
+}
+
+class _VideoPrivateState extends ConsumerState<VideoPrivate>
+    with WidgetsBindingObserver {
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    Future.microtask(() => ref.read(authProvider.notifier).bootstrap());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    unawaited(ref.read(authProvider.notifier).onLifecycleChanged(state));
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     const accent = Color(0xffa5efd7);
+    final showVeil = ref.watch(authProvider.select((s) => s.privacyVeil));
     return MaterialApp.router(
       title: 'Video Private',
       debugShowCheckedModeBanner: false,
@@ -53,6 +106,24 @@ class VideoPrivate extends ConsumerWidget {
             ),
           ),
         ),
+      ),
+      builder: (context, child) => Stack(
+        fit: StackFit.expand,
+        children: [
+          child ?? const SizedBox.shrink(),
+          if (showVeil)
+            const ColoredBox(
+              key: Key('privacy_veil'),
+              color: Color(0xff0c0e12),
+              child: Center(
+                child: Icon(
+                  Icons.lock_outline_rounded,
+                  size: 48,
+                  color: Color(0xffa5efd7),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }

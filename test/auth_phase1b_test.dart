@@ -1,0 +1,434 @@
+import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:video_private/features/auth/auth_controller.dart';
+import 'package:video_private/features/auth/vault_service.dart';
+import 'package:video_private/features/library/library.dart';
+import 'package:video_private/features/player/engine.dart';
+import 'package:video_private/features/player/player_page.dart';
+import 'package:video_private/main.dart';
+
+class FakeVaultService implements VaultService {
+  FakeVaultService({
+    this.statusState = VaultStoreStatus.uninitialized,
+    this.displayName = '',
+    this.password,
+    this.autoLockSeconds = 0,
+    bool startUnlocked = false,
+  }) : _sessionId = startUnlocked ? 'session-1' : null;
+
+  VaultStoreStatus statusState;
+  String displayName;
+  String? password;
+  int autoLockSeconds;
+  String? _sessionId;
+  int _sessionCounter = 1;
+  int lockCalls = 0;
+  void Function()? _onScreenLocked;
+
+  @override
+  void setOnNativeScreenLocked(void Function()? handler) {
+    _onScreenLocked = handler;
+  }
+
+  void triggerNativeScreenLock() {
+    _sessionId = null;
+    lockCalls++;
+    _onScreenLocked?.call();
+  }
+
+  VaultSnapshot _snapshot() => VaultSnapshot(
+    storeStatus: statusState,
+    displayName: displayName,
+    autoLockSeconds: autoLockSeconds,
+    locked: _sessionId == null,
+    sessionId: _sessionId,
+    role: _sessionId == null ? null : 'real',
+  );
+
+  @override
+  Future<VaultSnapshot> status() async => _snapshot();
+
+  @override
+  Future<VaultSnapshot> setup({
+    required String displayName,
+    required String password,
+  }) async {
+    if (statusState != VaultStoreStatus.uninitialized) {
+      throw const VaultException('invalid_state');
+    }
+    this.displayName = displayName.trim().isEmpty ? '本地空间' : displayName.trim();
+    this.password = password;
+    statusState = VaultStoreStatus.ready;
+    _sessionId = 'session-${++_sessionCounter}';
+    return _snapshot();
+  }
+
+  @override
+  Future<VaultUnlockResponse> unlock(String password) async {
+    if (statusState == VaultStoreStatus.uninitialized) {
+      return VaultUnlockResponse(VaultUnlockResult.uninitialized, _snapshot());
+    }
+    if (statusState == VaultStoreStatus.corrupted) {
+      return VaultUnlockResponse(VaultUnlockResult.corrupted, _snapshot());
+    }
+    if (password != this.password) {
+      _sessionId = null;
+      return VaultUnlockResponse(VaultUnlockResult.invalid, _snapshot());
+    }
+    _sessionId = 'session-${++_sessionCounter}';
+    return VaultUnlockResponse(VaultUnlockResult.success, _snapshot());
+  }
+
+  @override
+  Future<VaultSnapshot> changePassword({
+    required String sessionId,
+    required String currentPassword,
+    required String newPassword,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    if (currentPassword != password) {
+      throw const VaultException('invalid_password');
+    }
+    password = newPassword;
+    return _snapshot();
+  }
+
+  @override
+  Future<VaultSnapshot> setAutoLockSeconds({
+    required String sessionId,
+    required int seconds,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    if (!const {0, 30, 60, 300}.contains(seconds)) {
+      throw const VaultException('invalid_argument');
+    }
+    autoLockSeconds = seconds;
+    return _snapshot();
+  }
+
+  @override
+  Future<VaultSnapshot> lock() async {
+    lockCalls++;
+    _sessionId = null;
+    return _snapshot();
+  }
+
+  @override
+  Future<bool> verifySession(String sessionId) async =>
+      _sessionId != null && _sessionId == sessionId;
+}
+
+void main() {
+  testWidgets(
+    'A01: first launch requires setup with anti-loss acknowledgment before library access',
+    (tester) async {
+      final fake = FakeVaultService();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [vaultServiceProvider.overrideWithValue(fake)],
+          child: const VideoPrivate(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Must land on setup screen, never exposing library actions.
+      expect(find.text('创建本地私密空间'), findsOneWidget);
+      expect(find.text('选择视频'), findsNothing);
+      expect(find.textContaining('卸载'), findsOneWidget);
+
+      await tester.enterText(find.byKey(const Key('setup_name')), '个人影院');
+      await tester.enterText(
+        find.byKey(const Key('setup_password')),
+        'StrongPass#2026',
+      );
+      await tester.enterText(
+        find.byKey(const Key('setup_confirm')),
+        'StrongPass#2026',
+      );
+      await tester.ensureVisible(find.byKey(const Key('setup_risk_checkbox')));
+      await tester.tap(find.byKey(const Key('setup_risk_checkbox')));
+      await tester.pump();
+      await tester.ensureVisible(find.byKey(const Key('setup_submit')));
+      await tester.tap(find.byKey(const Key('setup_submit')));
+      await tester.pumpAndSettle();
+
+      expect(find.text('播放本地视频'), findsOneWidget);
+      expect(fake.displayName, '个人影院');
+    },
+  );
+
+  testWidgets(
+    'A01: cold start with ready vault enforces login gate and rejects wrong password',
+    (tester) async {
+      final fake = FakeVaultService(
+        statusState: VaultStoreStatus.ready,
+        displayName: '个人影院',
+        password: 'StrongPass#2026',
+        startUnlocked: false,
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [vaultServiceProvider.overrideWithValue(fake)],
+          child: const VideoPrivate(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.text('个人影院'), findsOneWidget);
+      expect(find.text('选择视频'), findsNothing);
+
+      // Wrong password stays locked with generic failure message.
+      await tester.enterText(find.byKey(const Key('login_password')), 'wrong');
+      await tester.tap(find.byKey(const Key('login_submit')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('密码不正确'), findsOneWidget);
+      expect(find.text('选择视频'), findsNothing);
+
+      // Correct password unlocks to library.
+      await tester.enterText(
+        find.byKey(const Key('login_password')),
+        'StrongPass#2026',
+      );
+      await tester.tap(find.byKey(const Key('login_submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('播放本地视频'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'A02: corrupted config shows recovery warning and never offers auto-overwrite setup',
+    (tester) async {
+      final fake = FakeVaultService(statusState: VaultStoreStatus.corrupted);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [vaultServiceProvider.overrideWithValue(fake)],
+          child: const VideoPrivate(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      expect(find.textContaining('安全配置异常'), findsOneWidget);
+      expect(find.byKey(const Key('setup_submit')), findsNothing);
+      expect(find.text('选择视频'), findsNothing);
+    },
+  );
+
+  test(
+    'A01: background lifecycle activates privacy veil, checks monotonic grace, and screen lock ignores grace',
+    () async {
+      var now = Duration.zero;
+      final fake = FakeVaultService(
+        statusState: VaultStoreStatus.ready,
+        displayName: '个人影院',
+        password: 'StrongPass#2026',
+        autoLockSeconds: 30,
+        startUnlocked: true,
+      );
+      final container = ProviderContainer(
+        overrides: [
+          vaultServiceProvider.overrideWithValue(fake),
+          monotonicClockProvider.overrideWithValue(() => now),
+        ],
+      );
+      addTearDown(container.dispose);
+
+      final auth = container.read(authProvider.notifier);
+      await auth.bootstrap();
+      expect(container.read(authProvider).isUnlocked, isTrue);
+
+      // Add an in-memory library item to ensure locking clears it.
+      container.read(libraryProvider.notifier).add(const [
+        LocalVideo('content://media/9', 'secret.mkv', 1024),
+      ]);
+      expect(container.read(libraryProvider), hasLength(1));
+
+      // Going inactive immediately shows privacy veil.
+      await auth.onLifecycleChanged(AppLifecycleState.inactive);
+      expect(container.read(authProvider).privacyVeil, isTrue);
+      await auth.onLifecycleChanged(AppLifecycleState.paused);
+
+      // Resume within 30s grace keeps session unlocked and drops veil.
+      now += const Duration(seconds: 15);
+      await auth.onLifecycleChanged(AppLifecycleState.resumed);
+      expect(container.read(authProvider).isUnlocked, isTrue);
+      expect(container.read(authProvider).privacyVeil, isFalse);
+
+      // Going background beyond 30s grace locks BEFORE clearing veil on resume.
+      await auth.onLifecycleChanged(AppLifecycleState.paused);
+      now += const Duration(seconds: 31);
+      await auth.onLifecycleChanged(AppLifecycleState.resumed);
+      expect(container.read(authProvider).isUnlocked, isFalse);
+      expect(container.read(authProvider).phase, AuthPhase.locked);
+      expect(container.read(libraryProvider), isEmpty);
+
+      // Re-unlock and verify native screen lock ignores 30s grace immediately.
+      await auth.unlock('StrongPass#2026');
+      expect(container.read(authProvider).isUnlocked, isTrue);
+      fake.triggerNativeScreenLock();
+      await Future<void>.delayed(Duration.zero);
+      expect(container.read(authProvider).isUnlocked, isFalse);
+      expect(container.read(authProvider).phase, AuthPhase.locked);
+    },
+  );
+
+  testWidgets(
+    'Phase 1B settings: change password, update auto-lock grace, view licenses, and lock now',
+    (tester) async {
+      final fake = FakeVaultService(
+        statusState: VaultStoreStatus.ready,
+        displayName: '个人影院',
+        password: 'OldPassword#1',
+        autoLockSeconds: 0,
+        startUnlocked: true,
+      );
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [vaultServiceProvider.overrideWithValue(fake)],
+          child: const VideoPrivate(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      // Open Settings from LibraryPage.
+      await tester.tap(find.byTooltip('安全与设置'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('安全与隐私设置'), findsOneWidget);
+      expect(find.textContaining('SQLCipher'), findsOneWidget);
+      expect(find.textContaining('AndroidX Media3'), findsOneWidget);
+
+      // Update auto-lock grace to 60s.
+      await tester.tap(find.text('1 分钟'));
+      await tester.pumpAndSettle();
+      expect(fake.autoLockSeconds, 60);
+
+      // Change password.
+      await tester.tap(find.text('修改登录密码'));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const Key('change_current_password')),
+        'OldPassword#1',
+      );
+      await tester.enterText(
+        find.byKey(const Key('change_new_password')),
+        'NewPassword#2',
+      );
+      await tester.enterText(
+        find.byKey(const Key('change_confirm_password')),
+        'NewPassword#2',
+      );
+      await tester.tap(find.byKey(const Key('change_password_submit')));
+      await tester.pumpAndSettle();
+      expect(fake.password, 'NewPassword#2');
+
+      // Lock immediately returns to login gate and requires new password.
+      await tester.ensureVisible(find.text('立即锁定'));
+      await tester.tap(find.text('立即锁定'));
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('login_password')), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const Key('login_password')),
+        'OldPassword#1',
+      );
+      await tester.tap(find.byKey(const Key('login_submit')));
+      await tester.pumpAndSettle();
+      expect(find.textContaining('密码不正确'), findsOneWidget);
+
+      await tester.enterText(
+        find.byKey(const Key('login_password')),
+        'NewPassword#2',
+      );
+      await tester.tap(find.byKey(const Key('login_submit')));
+      await tester.pumpAndSettle();
+      expect(find.text('播放本地视频'), findsOneWidget);
+    },
+  );
+
+  testWidgets(
+    'A01: native screen lock while playing releases engine, clears library, and returns to login gate',
+    (tester) async {
+      final fake = FakeVaultService(
+        statusState: VaultStoreStatus.ready,
+        displayName: '个人影院',
+        password: 'StrongPass#2026',
+        autoLockSeconds: 300,
+        startUnlocked: true,
+      );
+      final engines = <_LockTestEngine>[];
+      const filesChannel = MethodChannel('vp/files');
+      tester.binding.defaultBinaryMessenger.setMockMethodCallHandler(
+        filesChannel,
+        (_) async => [
+          {'uri': 'content://media/77', 'name': 'private_sample.mkv'},
+        ],
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            vaultServiceProvider.overrideWithValue(fake),
+            engineFactory.overrideWithValue((type, file, pos, play, speed) {
+              final e = _LockTestEngine(type, file, pos, play, speed);
+              engines.add(e);
+              return e;
+            }),
+          ],
+          child: const VideoPrivate(),
+        ),
+      );
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('选择视频'));
+      await tester.pumpAndSettle();
+      expect(engines, hasLength(1));
+      expect(engines.single.released, isFalse);
+
+      // System screen lock fires (ignores 300s grace period).
+      fake.triggerNativeScreenLock();
+      await tester.pumpAndSettle();
+
+      expect(engines.single.released, isTrue);
+      expect(find.byKey(const Key('login_password')), findsOneWidget);
+      expect(find.text('private_sample.mkv'), findsNothing);
+    },
+  );
+}
+
+class _LockTestEngine extends VideoEngine {
+  _LockTestEngine(
+    this.type,
+    super.file,
+    super.position,
+    super.playing,
+    super.speed,
+  ) {
+    duration = const Duration(minutes: 5);
+    seekable = true;
+    loading = false;
+  }
+
+  @override
+  final Engine type;
+  bool released = false;
+
+  @override
+  Widget surface() => const SizedBox.expand();
+
+  @override
+  Future<void> command(String action, [Object? value]) async {
+    if (action == 'pause') playing = false;
+    publish();
+  }
+
+  @override
+  Future<void> release() async {
+    released = true;
+  }
+}

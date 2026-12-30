@@ -1,0 +1,248 @@
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:material_ui/material_ui.dart';
+
+import '../auth/auth_controller.dart';
+
+class SettingsPage extends ConsumerWidget {
+  const SettingsPage({super.key});
+
+  static const _graceOptions = <(int, String)>[
+    (0, '立即'),
+    (30, '30 秒'),
+    (60, '1 分钟'),
+    (300, '5 分钟'),
+  ];
+
+  Future<void> _showChangePasswordDialog(BuildContext context) async {
+    final updated = await showDialog<bool>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const _ChangePasswordDialog(),
+    );
+    if (updated == true && context.mounted) {
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(const SnackBar(content: Text('登录密码已更新。')));
+    }
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final auth = ref.watch(authProvider);
+    return Scaffold(
+      appBar: AppBar(title: const Text('安全与隐私设置')),
+      body: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 700),
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.fromLTRB(20, 16, 20, 32),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  const Text(
+                    '自动锁定宽限',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '切到后台时立即启用隐私遮罩；系统锁屏始终立即锁定，不享受宽限。',
+                    style: TextStyle(fontSize: 13, color: Color(0xffa1a9b3)),
+                  ),
+                  const SizedBox(height: 12),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      for (final (seconds, label) in _graceOptions)
+                        ChoiceChip(
+                          label: Text(label),
+                          selected: auth.autoLockSeconds == seconds,
+                          onSelected: (_) => ref
+                              .read(authProvider.notifier)
+                              .setAutoLockSeconds(seconds),
+                        ),
+                    ],
+                  ),
+                  const SizedBox(height: 24),
+                  ListTile(
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.password_rounded),
+                    title: const Text('修改登录密码'),
+                    subtitle: const Text('原子更新密钥槽，失败可恢复原配置'),
+                    trailing: const Icon(Icons.chevron_right_rounded),
+                    onTap: () => _showChangePasswordDialog(context),
+                  ),
+                  const Divider(height: 28),
+                  const Text(
+                    '本地存储与防丢声明',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    '• 所有私密配置与加密数据库均存于本机应用内部私有沙盒，其他应用、系统相册与电脑 USB 均无法扫描。\n'
+                    '• 已禁用系统自动备份与设备迁移规则，默认启用窗口与视频层防截屏保护。\n'
+                    '• 本应用为单机离线模式，不提供云端密码找回。卸载应用、清除应用数据、换机或遗忘密码可能导致数据永久丢失。',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Color(0xffcfd6df),
+                      height: 1.65,
+                    ),
+                  ),
+                  const Divider(height: 28),
+                  const Text(
+                    '开源协议声明',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w700),
+                  ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    '• AndroidX Media3 (ExoPlayer) — Apache-2.0\n'
+                    '• media_kit / libmpv / FFmpeg — MIT + LGPL-2.1 / LGPL-3.0\n'
+                    '• SQLCipher for Android — BSD License\n'
+                    '• argon2kt — MIT License\n'
+                    '• Flutter / Dart / Riverpod / GoRouter — BSD-3 / MIT',
+                    style: TextStyle(
+                      fontSize: 13,
+                      color: Color(0xffa1a9b3),
+                      height: 1.65,
+                    ),
+                  ),
+                  const SizedBox(height: 28),
+                  FilledButton.icon(
+                    onPressed: () => ref.read(authProvider.notifier).lockNow(),
+                    icon: const Icon(Icons.lock_rounded),
+                    label: const Text('立即锁定'),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _ChangePasswordDialog extends ConsumerStatefulWidget {
+  const _ChangePasswordDialog();
+
+  @override
+  ConsumerState<_ChangePasswordDialog> createState() =>
+      _ChangePasswordDialogState();
+}
+
+class _ChangePasswordDialogState extends ConsumerState<_ChangePasswordDialog> {
+  final _currentCtrl = TextEditingController();
+  final _nextCtrl = TextEditingController();
+  final _confirmCtrl = TextEditingController();
+  String? _error;
+  bool _submitting = false;
+
+  @override
+  void dispose() {
+    _currentCtrl.dispose();
+    _nextCtrl.dispose();
+    _confirmCtrl.dispose();
+    super.dispose();
+  }
+
+  Future<void> _submit() async {
+    if (_nextCtrl.text.length < 4) {
+      setState(() => _error = '新密码至少 4 位。');
+      return;
+    }
+    if (_nextCtrl.text != _confirmCtrl.text) {
+      setState(() => _error = '两次输入的新密码不一致。');
+      return;
+    }
+    setState(() {
+      _submitting = true;
+      _error = null;
+    });
+    final failure = await ref
+        .read(authProvider.notifier)
+        .changePassword(
+          currentPassword: _currentCtrl.text,
+          newPassword: _nextCtrl.text,
+        );
+    if (!mounted) return;
+    if (failure == null) {
+      Navigator.pop(context, true);
+    } else {
+      setState(() {
+        _submitting = false;
+        _error = failure;
+      });
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('修改登录密码'),
+      content: SingleChildScrollView(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Text(
+              '仅重包密钥配置，不会重加密已有视频文件。',
+              style: TextStyle(fontSize: 12, color: Colors.white70),
+            ),
+            const SizedBox(height: 12),
+            TextField(
+              key: const Key('change_current_password'),
+              controller: _currentCtrl,
+              obscureText: true,
+              enabled: !_submitting,
+              decoration: const InputDecoration(
+                labelText: '当前密码',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('change_new_password'),
+              controller: _nextCtrl,
+              obscureText: true,
+              enabled: !_submitting,
+              decoration: const InputDecoration(
+                labelText: '新密码（建议 8 位以上）',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            const SizedBox(height: 10),
+            TextField(
+              key: const Key('change_confirm_password'),
+              controller: _confirmCtrl,
+              obscureText: true,
+              enabled: !_submitting,
+              decoration: const InputDecoration(
+                labelText: '确认新密码',
+                border: OutlineInputBorder(),
+              ),
+            ),
+            if (_error != null) ...[
+              const SizedBox(height: 10),
+              Text(
+                _error!,
+                style: const TextStyle(color: Color(0xffff8a80), fontSize: 13),
+              ),
+            ],
+          ],
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: _submitting ? null : () => Navigator.pop(context, false),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('change_password_submit'),
+          onPressed: _submitting ? null : _submit,
+          child: Text(_submitting ? '正在更新…' : '保存新密码'),
+        ),
+      ],
+    );
+  }
+}

@@ -1,11 +1,21 @@
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
+import 'package:video_private/features/auth/vault_service.dart';
 import 'package:video_private/features/player/player_page.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:video_private/features/library/library.dart';
 import 'package:video_private/features/player/engine.dart';
 import 'package:video_private/main.dart';
+
+import 'auth_phase1b_test.dart' show FakeVaultService;
+
+VaultService _unlockedVault() => FakeVaultService(
+  statusState: VaultStoreStatus.ready,
+  displayName: '测试空间',
+  password: 'test',
+  startUnlocked: true,
+);
 
 class TestEngine extends VideoEngine {
   TestEngine(
@@ -134,7 +144,12 @@ void main() {
         {'uri': second.uri, 'name': '另一个.mp4'},
       ];
     });
-    await tester.pumpWidget(const ProviderScope(child: VideoPrivate()));
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [vaultServiceProvider.overrideWithValue(_unlockedVault())],
+        child: const VideoPrivate(),
+      ),
+    );
     await tester.pumpAndSettle();
     for (var i = 0; i < 2; i++) {
       await tester.ensureVisible(find.text('选择视频'));
@@ -160,7 +175,12 @@ void main() {
           message: 'sensitive_filename',
         );
       });
-      await tester.pumpWidget(const ProviderScope(child: VideoPrivate()));
+      await tester.pumpWidget(
+      ProviderScope(
+        overrides: [vaultServiceProvider.overrideWithValue(_unlockedVault())],
+        child: const VideoPrivate(),
+      ),
+    );
       await tester.pumpAndSettle();
       await tester.tap(find.text('选择视频'));
       await tester.pumpAndSettle();
@@ -183,6 +203,7 @@ void main() {
     await tester.pumpWidget(
       ProviderScope(
         overrides: [
+          vaultServiceProvider.overrideWithValue(_unlockedVault()),
           engineFactory.overrideWithValue((type, file, position, play, speed) {
             final player = TestEngine(type, file, position, play, speed);
             players.add(player);
