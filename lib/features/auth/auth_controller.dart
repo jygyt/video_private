@@ -372,7 +372,7 @@ class AuthController extends Notifier<AuthState> {
           }
         }
       case AppLifecycleState.detached:
-        if (state.isUnlocked) {
+        if (state.isUnlocked && !inSystemPicker) {
           await lockNow(keepVeil: true);
         }
       case AppLifecycleState.resumed:

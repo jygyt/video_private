@@ -82,7 +82,7 @@ private class MediaSurface(
                     "open" -> {
                         val uri = Uri.parse(call.argument<String>("uri"))
                         diagnostics.breadcrumb("MEDIA3_OPEN scheme=${uri.scheme}")
-                        if (uri.scheme != "content" && uri.scheme != "vpriv") {
+                        if (uri.scheme != "content" && uri.scheme != "vpriv" && uri.scheme != "file") {
                             reply.error("source", null, null)
                             return@setMethodCallHandler
                         }

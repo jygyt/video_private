@@ -28,6 +28,8 @@ import app.videoprivate.video_private.vault.LocalVideoScanner
 import app.videoprivate.video_private.vault.M3u8Parser
 import app.videoprivate.video_private.vault.M3u8PlaylistInputStream
 import app.videoprivate.video_private.vault.UnlockOutcomeKind
+import app.videoprivate.video_private.vault.VaultAppRuntime
+import app.videoprivate.video_private.vault.VaultAppRuntimeHolder
 import app.videoprivate.video_private.vault.VaultSessionManager
 import app.videoprivate.video_private.vault.VprivWriteMeta
 import io.flutter.embedding.android.FlutterActivity
@@ -38,7 +40,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -49,11 +51,12 @@ class MainActivity : FlutterActivity() {
     private var pendingDeleteLatch: CountDownLatch? = null
     private val pendingDeleteApproved = AtomicBoolean(false)
     private val pendingSharedUris = mutableListOf<Uri>()
-    private val worker = Executors.newSingleThreadExecutor()
-    private val vaultWorker = Executors.newFixedThreadPool(4)
-    private lateinit var vaultManager: VaultSessionManager
+    private lateinit var runtime: VaultAppRuntimeHolder
+    private val worker: ExecutorService get() = runtime.ioWorker
+    private val vaultWorker: ExecutorService get() = runtime.vaultWorker
+    private val vaultManager: VaultSessionManager get() = runtime.vaultManager
     private lateinit var sourceAccessor: AndroidSourceFileAccessor
-    private lateinit var diagnostics: DebugCrashDiagnostics
+    private val diagnostics: DebugCrashDiagnostics get() = runtime.diagnostics!!
     private var vaultEventsChannel: MethodChannel? = null
     private var screenReceiverRegistered = false
 
@@ -82,9 +85,8 @@ class MainActivity : FlutterActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
-        diagnostics = DebugCrashDiagnostics(this)
-        diagnostics.installOnLaunch()
-        vaultManager = VaultSessionManager(noBackupFilesDir)
+        runtime = VaultAppRuntime.get(this)
+        diagnostics.breadcrumb("ACTIVITY_CREATE savedState=${savedInstanceState != null}")
         sourceAccessor = AndroidSourceFileAccessor(this, ::launchDeleteIntentSenderAndAwait)
         super.onCreate(savedInstanceState)
         captureSharedIntent(intent)
@@ -122,6 +124,7 @@ class MainActivity : FlutterActivity() {
                     pendingPick = result
                     val all = call.argument<Boolean>("all") == true
                     diagnostics.breadcrumb("PICK_LAUNCH all=$all")
+                    runtime.beginSystemPicker()
                     val request = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                         addCategory(Intent.CATEGORY_OPENABLE)
                         type = if (all) "*/*" else "video/*"
@@ -132,6 +135,7 @@ class MainActivity : FlutterActivity() {
                     try {
                         startActivityForResult(request, OPEN_VIDEO)
                     } catch (t: Throwable) {
+                        runtime.endSystemPicker()
                         diagnostics.recordThrowable("pick_launch", t)
                         pendingPick = null
                         result.error("unavailable", null, null)
@@ -387,6 +391,7 @@ class MainActivity : FlutterActivity() {
                 }
                 pendingVaultImport = PendingImportRequest(sessionId, result)
                 diagnostics.breadcrumb("VAULT_IMPORT_LAUNCH all=$all")
+                runtime.beginSystemPicker()
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = if (all) "*/*" else "video/*"
@@ -400,6 +405,7 @@ class MainActivity : FlutterActivity() {
                 try {
                     startActivityForResult(intent, IMPORT_VAULT_VIDEO)
                 } catch (t: Throwable) {
+                    runtime.endSystemPicker()
                     diagnostics.recordThrowable("vault_import_launch", t)
                     pendingVaultImport = null
                     result.error("unavailable", null, null)
@@ -420,6 +426,7 @@ class MainActivity : FlutterActivity() {
                         val mime = item.mime.ifBlank { "application/octet-stream" }
                         runOnUiThread {
                             pendingVaultExport = PendingExportRequest(sessionId, itemId, result)
+                            runtime.beginSystemPicker()
                             val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                                 addCategory(Intent.CATEGORY_OPENABLE)
                                 type = mime
@@ -429,6 +436,7 @@ class MainActivity : FlutterActivity() {
                             try {
                                 startActivityForResult(intent, EXPORT_VAULT_VIDEO)
                             } catch (_: Exception) {
+                                runtime.endSystemPicker()
                                 pendingVaultExport = null
                                 result.error("unavailable", null, null)
                             }
@@ -653,16 +661,27 @@ class MainActivity : FlutterActivity() {
         try {
             diagnostics.breadcrumb("ACTIVITY_RESULT req=$requestCode res=$resultCode")
             when (requestCode) {
-                OPEN_VIDEO -> handleOrdinaryPickResult(resultCode, data)
-                IMPORT_VAULT_VIDEO -> handleVaultImportResult(resultCode, data)
-                EXPORT_VAULT_VIDEO -> handleVaultExportResult(resultCode, data)
+                OPEN_VIDEO -> {
+                    runtime.endSystemPicker()
+                    handleOrdinaryPickResult(resultCode, data)
+                }
+                IMPORT_VAULT_VIDEO -> {
+                    runtime.endSystemPicker()
+                    handleVaultImportResult(resultCode, data)
+                }
+                EXPORT_VAULT_VIDEO -> {
+                    runtime.endSystemPicker()
+                    handleVaultExportResult(resultCode, data)
+                }
                 DELETE_CONFIRM_SENDER -> {
+                    runtime.endSystemPicker()
                     pendingDeleteApproved.set(resultCode == Activity.RESULT_OK)
                     pendingDeleteLatch?.countDown()
                 }
                 else -> super.onActivityResult(requestCode, resultCode, data)
             }
         } catch (t: Throwable) {
+            runtime.endSystemPicker()
             diagnostics.recordThrowable("onActivityResult_$requestCode", t)
             pendingPick?.let { p ->
                 pendingPick = null
@@ -942,9 +961,11 @@ class MainActivity : FlutterActivity() {
         var launched = false
         runOnUiThread {
             try {
+                runtime.beginSystemPicker()
                 startIntentSenderForResult(sender, DELETE_CONFIRM_SENDER, null, 0, 0, 0)
                 launched = true
             } catch (t: Throwable) {
+                runtime.endSystemPicker()
                 diagnostics.recordThrowable("delete_intent_sender", t)
                 pendingDeleteApproved.set(false)
                 latch.countDown()
@@ -956,8 +977,11 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
-        if (::diagnostics.isInitialized) {
-            diagnostics.breadcrumb("APP_DESTROY")
+        if (::runtime.isInitialized) {
+            diagnostics.breadcrumb(
+                "APP_DESTROY finishing=$isFinishing changingCfg=$isChangingConfigurations picker=${runtime.isSystemPickerActive()}"
+            )
+            runtime.onActivityDestroyed(isFinishing, isChangingConfigurations)
         }
         pendingPick = null
         pendingVaultImport = null
@@ -970,11 +994,6 @@ class MainActivity : FlutterActivity() {
             runCatching { unregisterReceiver(screenOffReceiver) }
             screenReceiverRegistered = false
         }
-        if (::vaultManager.isInitialized) {
-            runCatching { vaultManager.close() }
-        }
-        worker.shutdownNow()
-        vaultWorker.shutdownNow()
         super.onDestroy()
     }
 

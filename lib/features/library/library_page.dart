@@ -638,6 +638,12 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
           label: Text(_picking ? '正在读取…' : '选择视频'),
         ),
         const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: _picking ? null : () => context.push('/scanner'),
+          icon: const Icon(Icons.radar_rounded),
+          label: const Text('内置全盘扫描（免系统选择器 / 支持 M3U8）'),
+        ),
+        const SizedBox(height: 6),
         TextButton(
           onPressed: _picking ? null : () => _pick(all: true),
           child: const Text('找不到视频？浏览所有文件'),

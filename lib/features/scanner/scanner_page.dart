@@ -1,8 +1,9 @@
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../auth/auth_controller.dart';
-import '../library/library.dart' show clock;
+import '../library/library.dart' show LocalVideo, clock;
 import '../vault/vault_controller.dart';
 import 'local_scanner_service.dart';
 
@@ -271,27 +272,20 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                               final checked = _selectedPaths.contains(
                                 item.path,
                               );
-                              return CheckboxListTile(
-                                value: checked,
-                                onChanged: _importing
-                                    ? null
-                                    : (v) {
-                                        setState(() {
-                                          if (v == true) {
-                                            _selectedPaths.add(item.path);
-                                          } else {
-                                            _selectedPaths.remove(item.path);
-                                          }
-                                        });
-                                      },
-                                secondary: CircleAvatar(
-                                  backgroundColor: const Color(0xff182b2b),
-                                  child: Icon(
-                                    item.isM3u8
-                                        ? Icons.playlist_play_rounded
-                                        : Icons.movie_outlined,
-                                    color: accent,
-                                  ),
+                              return ListTile(
+                                leading: Checkbox(
+                                  value: checked,
+                                  onChanged: _importing
+                                      ? null
+                                      : (v) {
+                                          setState(() {
+                                            if (v == true) {
+                                              _selectedPaths.add(item.path);
+                                            } else {
+                                              _selectedPaths.remove(item.path);
+                                            }
+                                          });
+                                        },
                                 ),
                                 title: Text(
                                   item.name,
@@ -316,6 +310,36 @@ class _ScannerPageState extends ConsumerState<ScannerPage> {
                                   overflow: TextOverflow.ellipsis,
                                   style: const TextStyle(fontSize: 12),
                                 ),
+                                trailing: IconButton(
+                                  tooltip: '直接播放',
+                                  icon: Icon(
+                                    Icons.play_circle_outline_rounded,
+                                    color: accent,
+                                  ),
+                                  onPressed: _importing
+                                      ? null
+                                      : () => context.push(
+                                          '/play',
+                                          extra: LocalVideo(
+                                            'file://${item.path}',
+                                            item.isM3u8
+                                                ? '${item.name}.m3u8'
+                                                : item.name,
+                                            item.size,
+                                          ),
+                                        ),
+                                ),
+                                onTap: _importing
+                                    ? null
+                                    : () {
+                                        setState(() {
+                                          if (checked) {
+                                            _selectedPaths.remove(item.path);
+                                          } else {
+                                            _selectedPaths.add(item.path);
+                                          }
+                                        });
+                                      },
                               );
                             },
                           ),

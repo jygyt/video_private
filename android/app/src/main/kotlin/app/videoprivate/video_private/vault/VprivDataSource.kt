@@ -2,12 +2,14 @@ package app.videoprivate.video_private.vault
 
 import android.content.Context
 import android.net.Uri
+import android.os.Environment
 import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.BaseDataSource
 import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.DefaultDataSource
+import java.io.File
 import java.io.IOException
 
 @UnstableApi
@@ -18,9 +20,10 @@ class VprivAwareDataSourceFactory(
     private val defaultFactory = DefaultDataSource.Factory(context)
 
     override fun createDataSource(): DataSource =
-        RoutingDataSource(defaultFactory.createDataSource(), vaultManager)
+        RoutingDataSource(context.applicationContext, defaultFactory.createDataSource(), vaultManager)
 
     private class RoutingDataSource(
+        private val appContext: Context,
         private val fallback: DataSource,
         private val vaultManager: VaultSessionManager
     ) : BaseDataSource(/* isNetwork = */ false) {
@@ -38,6 +41,20 @@ class VprivAwareDataSourceFactory(
                 "vpriv" -> openVideo(uri, dataSpec)
                 "vpriv-sub" -> openSubtitle(uri, dataSpec)
                 "content" -> {
+                    activeFallback = fallback
+                    fallback.open(dataSpec)
+                }
+                "file" -> {
+                    val path = uri.path ?: throw IOException("Missing file path")
+                    val candidate = File(path)
+                    if (!ExternalFilePathGuard.isAllowedExternalFile(
+                            candidate,
+                            Environment.getExternalStorageDirectory(),
+                            appContext.noBackupFilesDir
+                        )
+                    ) {
+                        throw IOException("Forbidden internal file path")
+                    }
                     activeFallback = fallback
                     fallback.open(dataSpec)
                 }
