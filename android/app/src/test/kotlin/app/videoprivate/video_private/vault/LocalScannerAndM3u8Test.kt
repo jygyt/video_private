@@ -238,6 +238,31 @@ class LocalScannerAndM3u8Test {
         assertFalse(video.exists())
     }
 
+    @Test
+    fun fastScanSkipsLargeM3u8ContentsDirsWithHundredsOfExtensionlessSlices() {
+        val root = tempFolder.newFolder("emulated_fast_m3u8")
+        val dl = File(root, "Download/BrowserCache").apply { mkdirs() }
+        val contentsDir = File(dl, "film_01.m3u8_contents").apply { mkdirs() }
+        val sb = StringBuilder("#EXTM3U\n#EXT-X-VERSION:3\n")
+        for (i in 0 until 400) {
+            File(contentsDir, "seg_$i").writeBytes(makeFakeTsPacket(0x33, 512))
+            sb.append("#EXTINF:2.0,\nfilm_01.m3u8_contents/seg_").append(i).append('\n')
+        }
+        sb.append("#EXT-X-ENDLIST\n")
+        File(dl, "film_01.m3u8").writeText(sb.toString())
+
+        val t0 = System.nanoTime()
+        val results = LocalVideoScanner.scan(root)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+
+        assertEquals(1, results.size)
+        val bundle = results.single()
+        assertEquals(ScannedMediaKind.M3U8_BUNDLE, bundle.kind)
+        assertEquals(400, bundle.segmentCount)
+        assertEquals(400L * 512L, bundle.sizeBytes)
+        assertTrue("Fast scan should finish quickly, took ${elapsedMs}ms", elapsedMs < 3_000L)
+    }
+
     private fun makeFakeTsPacket(fill: Int, size: Int): ByteArray {
         val out = ByteArray(size) { fill.toByte() }
         var pos = 0

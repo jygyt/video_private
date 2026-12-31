@@ -4,6 +4,7 @@ import 'package:material_ui/material_ui.dart';
 
 import '../auth/auth_controller.dart';
 import '../auth/vault_service.dart';
+import '../update/app_updater.dart';
 import '../vault/vault_controller.dart';
 
 class SettingsPage extends ConsumerWidget {
@@ -104,6 +105,7 @@ class SettingsPage extends ConsumerWidget {
   @override
   Widget build(BuildContext context, WidgetRef ref) {
     final auth = ref.watch(authProvider);
+    final updateState = ref.watch(appUpdateProvider);
     return Scaffold(
       appBar: AppBar(title: const Text('安全与隐私设置')),
       body: SafeArea(
@@ -186,6 +188,65 @@ class SettingsPage extends ConsumerWidget {
                     subtitle: const Text('核验密文完整性、清理中断残片、从密文重建索引并核对未决删除'),
                     trailing: const Icon(Icons.chevron_right_rounded),
                     onTap: () => _runHealthCheck(context, ref),
+                  ),
+                  ListTile(
+                    key: const Key('settings_check_update_btn'),
+                    contentPadding: EdgeInsets.zero,
+                    leading: const Icon(Icons.system_update_outlined),
+                    title: Text(
+                      updateState.availableRelease != null
+                          ? '发现新版本 v${updateState.availableRelease!.version}'
+                          : '检查应用更新（jygyt_web）',
+                    ),
+                    subtitle: Text(
+                      updateState.checking
+                          ? '正在检查新版本…'
+                          : '当前版本 v${updateState.versionInfo.versionName} (#${updateState.versionInfo.versionCode})',
+                    ),
+                    trailing: updateState.checking
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(strokeWidth: 2),
+                          )
+                        : const Icon(Icons.chevron_right_rounded),
+                    onTap: updateState.checking
+                        ? null
+                        : () async {
+                            try {
+                              final res = await ref
+                                  .read(appUpdateProvider.notifier)
+                                  .checkForUpdate();
+                              if (!context.mounted) return;
+                              if (res.hasUpdate && res.release != null) {
+                                await showAppUpdateDialog(
+                                  context,
+                                  ref,
+                                  res.release!,
+                                );
+                              } else {
+                                ScaffoldMessenger.of(context)
+                                  ..clearSnackBars()
+                                  ..showSnackBar(
+                                    SnackBar(
+                                      content: Text(
+                                        '当前已是最新版本（v${res.currentVersion} #${res.currentVersionCode}）。',
+                                      ),
+                                    ),
+                                  );
+                              }
+                            } catch (_) {
+                              if (context.mounted) {
+                                ScaffoldMessenger.of(context)
+                                  ..clearSnackBars()
+                                  ..showSnackBar(
+                                    const SnackBar(
+                                      content: Text('检查更新失败，请检查网络或更新服务器状态。'),
+                                    ),
+                                  );
+                              }
+                            }
+                          },
                   ),
                   if (kDebugMode)
                     ListTile(

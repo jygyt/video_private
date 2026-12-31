@@ -10,6 +10,8 @@ import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.CancellationException
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
@@ -63,15 +65,23 @@ data class ParsedLocalM3u8(
     val totalSizeBytes: Long,
     val totalDurationMs: Long,
     val keyFiles: Set<File>,
-    val hasAes128Key: Boolean
-)
+    val hasAes128Key: Boolean,
+    val ownedDirs: Set<String> = emptySet(),
+    val segmentCountOverride: Int = segments.size
+) {
+    val effectiveSegmentCount: Int get() = if (segmentCountOverride > 0) segmentCountOverride else segments.size
+}
 
 object M3u8Parser {
     private val GENERIC_STEMS = setOf(
         "index", "playlist", "video", "stream", "main", "master", "m3u8", "local", "play"
     )
 
-    fun parseLocalPlaylist(playlistFile: File, cancelled: () -> Boolean = { false }): ParsedLocalM3u8? {
+    fun parseLocalPlaylist(
+        playlistFile: File,
+        cancelled: () -> Boolean = { false },
+        fastScan: Boolean = false
+    ): ParsedLocalM3u8? {
         if (!playlistFile.isFile || playlistFile.length() <= 0L || playlistFile.length() > 4L * 1024L * 1024L) {
             return null
         }
@@ -88,8 +98,8 @@ object M3u8Parser {
         var currentIv: ByteArray? = null
         var hasAes128 = false
         val keyFiles = linkedSetOf<File>()
-        val segments = mutableListOf<M3u8Segment>()
-        var totalSize = 0L
+        val rawSegRefs = mutableListOf<Triple<String, Long, Long>>() // ref, durationMs, seq
+        val keyBySeq = mutableMapOf<Long, Pair<File?, ByteArray?>>()
         var totalDuration = 0L
 
         for (rawLine in lines) {
@@ -136,26 +146,15 @@ object M3u8Parser {
                         // Remote stream playlist, not a self-contained local cache.
                         return null
                     }
-                    val segFile = resolveLocalFile(parentDir, line)
-                    if (segFile != null && segFile.isFile && segFile.length() > 0L) {
-                        val seq = mediaSequence + segments.size.toLong()
-                        segments.add(
-                            M3u8Segment(
-                                file = segFile,
-                                durationMs = pendingDurationMs,
-                                sequenceNumber = seq,
-                                keyFile = currentKeyFile,
-                                explicitIv = currentIv
-                            )
-                        )
-                        totalSize += segFile.length()
-                        totalDuration += pendingDurationMs
-                    }
+                    val seq = mediaSequence + rawSegRefs.size.toLong()
+                    rawSegRefs.add(Triple(line, pendingDurationMs, seq))
+                    if (currentKeyFile != null) keyBySeq[seq] = currentKeyFile to currentIv
+                    totalDuration += pendingDurationMs
                     pendingDurationMs = 0L
                 }
             }
         }
-        if (segments.isEmpty()) return null
+        if (rawSegRefs.isEmpty()) return null
 
         val stem = playlistFile.nameWithoutExtension.trim()
         val friendlyName = if (stem.isEmpty() ||
@@ -167,6 +166,71 @@ object M3u8Parser {
             stem
         }
 
+        // Fast-scan mode for playlists with > 24 segments: avoids 500-1000+ FUSE stat() calls per video!
+        // Samples up to 5 evenly-spaced segments to confirm local presence & estimate size;
+        // exact full-segment validation always runs during import (fastScan = false).
+        if (fastScan && rawSegRefs.size > 24) {
+            val sampleIndices = linkedSetOf(
+                0,
+                rawSegRefs.size / 4,
+                rawSegRefs.size / 2,
+                (rawSegRefs.size * 3) / 4,
+                rawSegRefs.lastIndex
+            )
+            var sampledBytes = 0L
+            var sampledValid = 0
+            val ownedDirs = linkedSetOf<String>()
+            val sampledSegs = mutableListOf<M3u8Segment>()
+            for (idx in sampleIndices) {
+                if (cancelled()) throw CancellationException()
+                val (ref, dur, seq) = rawSegRefs[idx]
+                val segFile = resolveLocalFile(parentDir, ref) ?: continue
+                val len = segFile.length()
+                if (len <= 0L) continue
+                sampledBytes += len
+                sampledValid++
+                segFile.parentFile?.path?.takeIf { it != parentDir.path }?.let { ownedDirs.add(it) }
+                val kp = keyBySeq[seq]
+                sampledSegs.add(M3u8Segment(segFile, dur, seq, kp?.first, kp?.second))
+            }
+            if (sampledValid == 0) return null
+            val estimatedTotal = (sampledBytes / sampledValid.toLong()) * rawSegRefs.size.toLong()
+            return ParsedLocalM3u8(
+                playlistFile = playlistFile,
+                displayName = friendlyName,
+                segments = sampledSegs,
+                totalSizeBytes = estimatedTotal,
+                totalDurationMs = totalDuration,
+                keyFiles = keyFiles,
+                hasAes128Key = hasAes128,
+                ownedDirs = ownedDirs,
+                segmentCountOverride = rawSegRefs.size
+            )
+        }
+
+        val segments = mutableListOf<M3u8Segment>()
+        val ownedDirs = linkedSetOf<String>()
+        var totalSize = 0L
+        for ((ref, dur, seq) in rawSegRefs) {
+            if (cancelled()) throw CancellationException()
+            val segFile = resolveLocalFile(parentDir, ref)
+            if (segFile != null && segFile.isFile && segFile.length() > 0L) {
+                val kp = keyBySeq[seq]
+                segments.add(
+                    M3u8Segment(
+                        file = segFile,
+                        durationMs = dur,
+                        sequenceNumber = seq,
+                        keyFile = kp?.first,
+                        explicitIv = kp?.second
+                    )
+                )
+                totalSize += segFile.length()
+                segFile.parentFile?.path?.takeIf { it != parentDir.path }?.let { ownedDirs.add(it) }
+            }
+        }
+        if (segments.isEmpty()) return null
+
         return ParsedLocalM3u8(
             playlistFile = playlistFile,
             displayName = friendlyName,
@@ -174,7 +238,9 @@ object M3u8Parser {
             totalSizeBytes = totalSize,
             totalDurationMs = totalDuration,
             keyFiles = keyFiles,
-            hasAes128Key = hasAes128
+            hasAes128Key = hasAes128,
+            ownedDirs = ownedDirs,
+            segmentCountOverride = segments.size
         )
     }
 
@@ -184,12 +250,25 @@ object M3u8Parser {
         if (cleaned.startsWith("file://", ignoreCase = true)) {
             val f = runCatching { File(URI(cleaned)) }.getOrNull()
                 ?: File(cleaned.removePrefix("file://"))
-            return if (f.isFile) f else null
+            if (f.isFile) return f
+            val siblingDir = f.parentFile?.name
+            if (!siblingDir.isNullOrEmpty()) {
+                val nested = File(File(baseDir, siblingDir), f.name)
+                if (nested.isFile) return nested
+            }
+            val byName = File(baseDir, f.name)
+            return if (byName.isFile) byName else null
         }
         val direct = if (cleaned.startsWith("/")) File(cleaned) else File(baseDir, cleaned)
         if (direct.isFile) return direct
-        // Some Android browsers rewrite absolute paths from another mount; try basename in same dir.
-        val byName = File(baseDir, File(cleaned).name)
+        // Some Android browsers rewrite absolute paths from another mount; try parent-subdir/name or basename.
+        val parsed = File(cleaned)
+        val parsedParent = parsed.parentFile?.name
+        if (!parsedParent.isNullOrEmpty()) {
+            val nested = File(File(baseDir, parsedParent), parsed.name)
+            if (nested.isFile) return nested
+        }
+        val byName = File(baseDir, parsed.name)
         if (byName.isFile) return byName
         return null
     }
@@ -352,14 +431,20 @@ object LocalVideoScanner {
         "alook", "xbrowser", "baidu", "m3u8", "videocache"
     )
     private val SKIP_DIR_NAMES = setOf(
-        ".thumbnails", ".trash", ".trashbin", "lost.dir"
+        ".thumbnails", ".trash", ".trashbin", "lost.dir",
+        "fonts", "log", "logs", "huaweiwallet", "googleinstaller",
+        "backup", "backups", "cache", "caches", "thumbnails",
+        "avatar", "emoji", "voice2", "image2", "sns"
+    )
+    private val M3U8_CONTENT_DIR_SUFFIXES = listOf(
+        ".m3u8_contents", "_m3u8_contents", ".m3u8.contents", ".ts_cache"
     )
 
     data class Listing(val folders: List<String>, val items: List<ScannedLocalMedia>)
 
     fun scan(
         rootDir: File,
-        maxDepth: Int = 8,
+        maxDepth: Int = 5,
         cancelled: () -> Boolean = { false }
     ): List<ScannedLocalMedia> {
         if (!rootDir.isDirectory) return emptyList()
@@ -383,14 +468,21 @@ object LocalVideoScanner {
         return collect(root, folder, null, cancelled)
     }
 
+    private fun isM3u8ContentDirName(name: String): Boolean {
+        val lower = name.lowercase()
+        return M3U8_CONTENT_DIR_SUFFIXES.any { lower.endsWith(it) }
+    }
+
     private fun allowedDirectory(parent: File, root: File, name: String): Boolean {
-        if (name.startsWith('.') || name.lowercase() in SKIP_DIR_NAMES) return false
+        val lower = name.lowercase()
+        if (name.startsWith('.') || lower in SKIP_DIR_NAMES) return false
         return !(parent.parentFile == root && parent.name.equals("Android", true) &&
             (name.equals("data", true) || name.equals("obb", true)))
     }
 
-    // A null depth lists just one folder. Recursive scans retain media candidates
-    // and playlist references only, never a list of every file on the device.
+    // A null depth lists just one folder. Recursive scans parse .m3u8 playlists BEFORE
+    // recursing into subdirectories, skipping owned .m3u8_contents segment folders and
+    // using single-call BasicFileAttributes to avoid 100k+ FUSE syscalls on real phones.
     private fun collect(
         root: File,
         folder: String,
@@ -400,6 +492,8 @@ object LocalVideoScanner {
         val folders = mutableListOf<String>()
         val items = mutableListOf<ScannedLocalMedia>()
         val ownedPaths = HashSet<String>()
+        val ownedSegmentDirs = HashSet<String>()
+        val fastScan = maxDepth != null
 
         fun visit(dir: File, relative: String, depth: Int) {
             if (cancelled()) throw CancellationException()
@@ -413,78 +507,132 @@ object LocalVideoScanner {
                 if (depth == 0) throw e
                 return
             }
-            entries.use {
-                for (path in it) {
+
+            val m3u8Files = mutableListOf<Pair<File, Long>>()
+            val videoFiles = mutableListOf<Triple<File, String, Pair<Long, Long>>>()
+            val unknownFiles = mutableListOf<Triple<File, Long, Long>>()
+            val childDirs = mutableListOf<Pair<File, String>>()
+
+            entries.use { stream ->
+                for (path in stream) {
                     if (cancelled()) throw CancellationException()
                     val file = path.toFile()
                     val name = file.name
                     if (name.startsWith('.')) continue
-                    if (file.isDirectory) {
-                        if (!allowedDirectory(dir, root, name) || Files.isSymbolicLink(path)) continue
+                    val attrs = try {
+                        Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+                    } catch (_: Exception) {
+                        continue
+                    }
+                    if (attrs.isSymbolicLink) continue
+                    if (attrs.isDirectory) {
+                        if (!allowedDirectory(dir, root, name)) continue
+                        if (fastScan && isM3u8ContentDirName(name)) continue
                         if (maxDepth == null) {
-                            folders.add(name)
+                            if (!isM3u8ContentDirName(name)) folders.add(name)
                         } else if (depth < maxDepth) {
-                            visit(file, if (relative.isEmpty()) name else "$relative/$name", depth + 1)
+                            childDirs.add(file to name)
                         }
                         continue
                     }
-                    val ext = file.extension.lowercase()
-                    val unknown = ext.isEmpty() && browser
-                    if (ext !in VIDEO_EXTENSIONS && ext != "m3u8" && ext != "m3u" && !unknown) continue
-                    if (Files.isSymbolicLink(path) || !file.isFile) continue
-                    val size = file.length()
+                    if (!attrs.isRegularFile) continue
+                    val size = attrs.size()
                     if (size <= 0L) continue
-                    if (ext == "m3u8" || ext == "m3u" || (unknown && startsWithExtM3u(file))) {
-                        val parsed = M3u8Parser.parseLocalPlaylist(file, cancelled) ?: continue
-                        for (seg in parsed.segments) {
-                            if (cancelled()) throw CancellationException()
-                            ownedPaths.add(seg.file.canonicalPath)
-                        }
-                        for (key in parsed.keyFiles) ownedPaths.add(key.canonicalPath)
+                    val mtime = attrs.lastModifiedTime().toMillis()
+                    val ext = file.extension.lowercase()
+                    when {
+                        ext == "m3u8" || ext == "m3u" -> m3u8Files.add(file to mtime)
+                        ext in VIDEO_EXTENSIONS -> videoFiles.add(Triple(file, ext, size to mtime))
+                        ext.isEmpty() && browser -> unknownFiles.add(Triple(file, size, mtime))
+                    }
+                }
+            }
+
+            // Phase 1: Parse local .m3u8 playlists first so owned slices & segment folders are skipped!
+            for ((file, mtime) in m3u8Files) {
+                if (cancelled()) throw CancellationException()
+                val parsed = M3u8Parser.parseLocalPlaylist(file, cancelled, fastScan = fastScan) ?: continue
+                for (seg in parsed.segments) {
+                    ownedPaths.add(seg.file.path)
+                }
+                for (key in parsed.keyFiles) ownedPaths.add(key.path)
+                ownedSegmentDirs.addAll(parsed.ownedDirs)
+                items.add(
+                    ScannedLocalMedia(
+                        file.path, parsed.displayName, relative, "m3u8", "video/mp2t",
+                        ScannedMediaKind.M3U8_BUNDLE, parsed.totalSizeBytes, parsed.totalDurationMs,
+                        parsed.effectiveSegmentCount, browser, mtime
+                    )
+                )
+            }
+
+            // Phase 2: Add standalone video files not owned by any local playlist.
+            for ((file, ext, sizeAndTime) in videoFiles) {
+                if (file.path in ownedPaths) continue
+                items.add(
+                    ScannedLocalMedia(
+                        file.path, file.name, relative, ext, mimeForExt(ext),
+                        ScannedMediaKind.SINGLE_FILE, sizeAndTime.first, 0L, 1, browser, sizeAndTime.second
+                    )
+                )
+            }
+
+            // Phase 3: Bounded sniffing of extensionless files in browser folders (never flood huge slice caches!).
+            if (unknownFiles.isNotEmpty() && unknownFiles.size <= 32) {
+                var sniffed = 0
+                for ((file, size, mtime) in unknownFiles) {
+                    if (cancelled()) throw CancellationException()
+                    if (file.path in ownedPaths) continue
+                    if (sniffed >= 24) break
+                    sniffed++
+                    val detected = sniffUnknownMedia(file, size) ?: continue
+                    if (detected == "m3u8") {
+                        val parsed = M3u8Parser.parseLocalPlaylist(file, cancelled, fastScan = fastScan) ?: continue
+                        for (seg in parsed.segments) ownedPaths.add(seg.file.path)
+                        for (key in parsed.keyFiles) ownedPaths.add(key.path)
+                        ownedSegmentDirs.addAll(parsed.ownedDirs)
                         items.add(
                             ScannedLocalMedia(
                                 file.path, parsed.displayName, relative, "m3u8", "video/mp2t",
                                 ScannedMediaKind.M3U8_BUNDLE, parsed.totalSizeBytes, parsed.totalDurationMs,
-                                parsed.segments.size, browser, file.lastModified()
+                                parsed.effectiveSegmentCount, browser, mtime
                             )
                         )
                     } else {
-                        val videoExt = if (unknown) sniffVideoExtension(file) ?: continue else ext
                         items.add(
                             ScannedLocalMedia(
-                                file.path, name, relative, videoExt, mimeForExt(videoExt),
-                                ScannedMediaKind.SINGLE_FILE, size, 0L, 1, browser, file.lastModified()
+                                file.path, file.name, relative, detected, mimeForExt(detected),
+                                ScannedMediaKind.SINGLE_FILE, size, 0L, 1, browser, mtime
                             )
                         )
                     }
                 }
             }
+
+            // Phase 4: Recurse only into non-segment subdirectories.
+            for ((subDir, name) in childDirs) {
+                if (cancelled()) throw CancellationException()
+                if (subDir.path in ownedSegmentDirs) continue
+                visit(subDir, if (relative.isEmpty()) name else "$relative/$name", depth + 1)
+            }
         }
 
         visit(if (folder.isEmpty()) root else File(root, folder), folder, 0)
         if (cancelled()) throw CancellationException()
-        // A playlist may occur after its slices or in a different directory.
         items.removeAll { it.kind == ScannedMediaKind.SINGLE_FILE && it.path in ownedPaths }
         items.sortByDescending { it.lastModifiedMs }
         folders.sortWith(String.CASE_INSENSITIVE_ORDER)
         return Listing(folders, items)
     }
 
-    private fun startsWithExtM3u(file: File): Boolean {
-        if (file.length() < 7L || file.length() > 4L * 1024L * 1024L) return false
+    private fun sniffUnknownMedia(file: File, size: Long): String? {
+        if (size < 7L) return null
         return runCatching {
-            val header = ByteArray(7)
-            RandomAccessFile(file, "r").use { it.readFully(header) }
-            String(header, StandardCharsets.US_ASCII) == "#EXTM3U"
-        }.getOrDefault(false)
-    }
-
-    private fun sniffVideoExtension(file: File): String? {
-        if (file.length() < 12L) return null
-        return runCatching {
-            val buf = ByteArray(minOf(file.length(), 256L).toInt())
+            val buf = ByteArray(minOf(size, 256L).toInt())
             RandomAccessFile(file, "r").use { it.readFully(buf) }
             when {
+                size <= 4L * 1024L * 1024L && buf.size >= 7 &&
+                    String(buf, 0, 7, StandardCharsets.US_ASCII) == "#EXTM3U" -> "m3u8"
                 buf.size >= 8 && buf[4] == 'f'.code.toByte() && buf[5] == 't'.code.toByte() &&
                     buf[6] == 'y'.code.toByte() && buf[7] == 'p'.code.toByte() -> "mp4"
                 buf.size >= 4 && buf[0] == 0x1A.toByte() && buf[1] == 0x45.toByte() &&

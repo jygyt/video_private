@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.IntentSender
+import android.content.pm.PackageInstaller
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.media.AudioManager
@@ -26,6 +27,8 @@ import app.videoprivate.video_private.nas.NasProtocol
 import app.videoprivate.video_private.nas.NasServerConfig
 import app.videoprivate.video_private.nas.NasSubtitleRef
 import app.videoprivate.video_private.nas.UntrustedCertificateException
+import app.videoprivate.video_private.update.AppUpdateParser
+import app.videoprivate.video_private.update.AppUpdater
 import app.videoprivate.video_private.vault.AndroidBiometricGate
 import app.videoprivate.video_private.vault.AndroidSourceFileAccessor
 import app.videoprivate.video_private.vault.DebugCrashDiagnostics
@@ -38,6 +41,8 @@ import app.videoprivate.video_private.vault.LocalVideoScanner
 import app.videoprivate.video_private.vault.M3u8Parser
 import app.videoprivate.video_private.vault.M3u8PlaylistInputStream
 import app.videoprivate.video_private.vault.ReturnedPickerResult
+import app.videoprivate.video_private.vault.ScannedLocalMedia
+import app.videoprivate.video_private.vault.ScannedMediaKind
 import app.videoprivate.video_private.vault.SystemPickerRouter
 import app.videoprivate.video_private.vault.UnlockOutcomeKind
 import app.videoprivate.video_private.vault.VaultAppRuntime
@@ -76,8 +81,33 @@ class MainActivity : FlutterActivity() {
     private lateinit var sourceAccessor: AndroidSourceFileAccessor
     private val diagnostics: DebugCrashDiagnostics get() = runtime.diagnostics!!
     private var vaultEventsChannel: MethodChannel? = null
+    private var updaterEventsChannel: MethodChannel? = null
     private lateinit var transfers: TransferUi
     private var screenReceiverRegistered = false
+    private var updateReceiverRegistered = false
+    private val updateDownloadActive = AtomicBoolean(false)
+
+    private val updateInstallReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action != AppUpdater.ACTION_INSTALL_RESULT) return
+            val status = intent.getIntExtra(PackageInstaller.EXTRA_STATUS, PackageInstaller.STATUS_FAILURE)
+            when (status) {
+                PackageInstaller.STATUS_PENDING_USER_ACTION -> {
+                    @Suppress("DEPRECATION")
+                    val confirmIntent = intent.getParcelableExtra<Intent>(Intent.EXTRA_INTENT)
+                    if (confirmIntent != null && !isFinishing && !isDestroyed) {
+                        runCatching { startActivity(confirmIntent) }
+                    }
+                }
+                PackageInstaller.STATUS_SUCCESS -> {
+                    runOnUiThread { updaterEventsChannel?.invokeMethod("install_status", "success") }
+                }
+                else -> {
+                    runOnUiThread { updaterEventsChannel?.invokeMethod("install_status", "failed") }
+                }
+            }
+        }
+    }
 
     private class PendingImportRequest(
         val sessionId: String,
@@ -134,11 +164,15 @@ class MainActivity : FlutterActivity() {
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             registerReceiver(screenOffReceiver, filter, Context.RECEIVER_NOT_EXPORTED)
+            registerReceiver(updateInstallReceiver, IntentFilter(AppUpdater.ACTION_INSTALL_RESULT), Context.RECEIVER_NOT_EXPORTED)
         } else {
             @Suppress("UnspecifiedRegisterReceiverFlag")
             registerReceiver(screenOffReceiver, filter)
+            @Suppress("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(updateInstallReceiver, IntentFilter(AppUpdater.ACTION_INSTALL_RESULT))
         }
         screenReceiverRegistered = true
+        updateReceiverRegistered = true
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -168,6 +202,10 @@ class MainActivity : FlutterActivity() {
         }
         MethodChannel(messenger, "vp/nas").setMethodCallHandler { call, result ->
             handleNasCall(call, result)
+        }
+        updaterEventsChannel = MethodChannel(messenger, "vp/updater_events")
+        MethodChannel(messenger, "vp/updater").setMethodCallHandler { call, result ->
+            handleUpdaterCall(call, result)
         }
         MethodChannel(messenger, "vp/files").setMethodCallHandler { call, result ->
             when {
@@ -251,7 +289,9 @@ class MainActivity : FlutterActivity() {
                     try {
                         val root = Environment.getExternalStorageDirectory()
                         val listing = if (folder == null) {
-                            LocalVideoScanner.Listing(emptyList(), LocalVideoScanner.scan(root, cancelled = cancelled))
+                            val scanned = LocalVideoScanner.scan(root, cancelled = cancelled)
+                            val merged = mergeWithMediaStoreVideos(root, scanned, cancelled)
+                            LocalVideoScanner.Listing(emptyList(), merged)
                         } else {
                             LocalVideoScanner.listFolder(root, folder, cancelled)
                         }
@@ -448,6 +488,69 @@ class MainActivity : FlutterActivity() {
         } else {
             checkSelfPermission(Manifest.permission.READ_EXTERNAL_STORAGE) == PackageManager.PERMISSION_GRANTED
         }
+    }
+
+    private fun mergeWithMediaStoreVideos(
+        root: File,
+        fsItems: List<ScannedLocalMedia>,
+        cancelled: () -> Boolean
+    ): List<ScannedLocalMedia> {
+        val byPath = LinkedHashMap<String, ScannedLocalMedia>(fsItems.size + 64)
+        for (item in fsItems) byPath[item.path] = item
+        val rootPath = runCatching { root.canonicalPath }.getOrDefault(root.path).trimEnd('/')
+        val cols = arrayOf(
+            MediaStore.MediaColumns.DATA,
+            MediaStore.MediaColumns.DISPLAY_NAME,
+            MediaStore.MediaColumns.SIZE,
+            MediaStore.Video.VideoColumns.DURATION,
+            MediaStore.MediaColumns.DATE_MODIFIED,
+            MediaStore.MediaColumns.MIME_TYPE
+        )
+        runCatching {
+            contentResolver.query(
+                MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                cols,
+                null,
+                null,
+                "${MediaStore.MediaColumns.DATE_MODIFIED} DESC"
+            )?.use { c ->
+                while (c.moveToNext()) {
+                    if (cancelled()) throw CancellationException()
+                    val path = c.getString(0) ?: continue
+                    if (path in byPath) continue
+                    val f = File(path)
+                    if (!f.isFile) continue
+                    val ext = f.extension.lowercase()
+                    if (ext == "ts" && f.parentFile?.name?.lowercase()?.contains("m3u8") == true) continue
+                    val size = c.getLong(2).takeIf { it > 0L } ?: f.length()
+                    if (size <= 0L) continue
+                    val duration = c.getLong(3).coerceAtLeast(0L)
+                    val modifiedMs = (c.getLong(4) * 1000L).takeIf { it > 0L } ?: f.lastModified()
+                    val mime = c.getString(5)?.takeIf { it.isNotBlank() } ?: LocalVideoScanner.mimeForExt(ext)
+                    val relDir = f.parentFile?.path
+                        ?.removePrefix(rootPath)
+                        ?.trimStart('/')
+                        .orEmpty()
+                    val isBrowser = relDir.lowercase().let {
+                        it.contains("download") || it.contains("quark") || it.contains("browser") || it.contains("m3u8")
+                    }
+                    byPath[path] = ScannedLocalMedia(
+                        path = path,
+                        displayName = c.getString(1)?.takeIf { it.isNotBlank() } ?: f.name,
+                        folderLabel = relDir,
+                        ext = ext.ifEmpty { "mp4" },
+                        mime = mime,
+                        kind = ScannedMediaKind.SINGLE_FILE,
+                        sizeBytes = size,
+                        durationMs = duration,
+                        segmentCount = 1,
+                        isBrowserDownload = isBrowser,
+                        lastModifiedMs = modifiedMs
+                    )
+                }
+            }
+        }
+        return byPath.values.sortedByDescending { it.lastModifiedMs }
     }
 
     private fun extractInMemoryFileProbe(file: File) = probeVideo { it.setDataSource(file.absolutePath) }
@@ -1407,6 +1510,75 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun handleUpdaterCall(call: MethodCall, result: MethodChannel.Result) {
+        when (call.method) {
+            "getVersionInfo" -> {
+                val (vName, vCode) = AppUpdater.getInstalledVersion(this)
+                result.success(
+                    mapOf(
+                        "versionName" to vName,
+                        "versionCode" to vCode,
+                        "serverUrl" to AppUpdateParser.DEFAULT_BASE_URL
+                    )
+                )
+            }
+            "checkUpdate" -> {
+                worker.execute {
+                    try {
+                        val res = AppUpdater.checkForUpdate(this).toMap()
+                        runOnUiThread { result.success(res) }
+                    } catch (e: Exception) {
+                        runOnUiThread { result.error("check_failed", e.message, null) }
+                    }
+                }
+            }
+            "downloadAndInstall" -> {
+                val downloadUrl = call.argument<String>("downloadUrl")?.trim().orEmpty()
+                val expectedSha256 = call.argument<String>("sha256")?.trim().orEmpty()
+                val expectedSize = (call.argument<Number>("fileSize")?.toLong() ?: 0L).coerceAtLeast(0L)
+                if (downloadUrl.isEmpty() || !downloadUrl.startsWith(AppUpdateParser.DEFAULT_BASE_URL)) {
+                    result.error("invalid_url", null, null)
+                    return
+                }
+                if (!AppUpdater.canRequestPackageInstalls(this)) {
+                    AppUpdater.openInstallPermissionSettings(this)
+                    result.error("permission_required", null, null)
+                    return
+                }
+                if (!updateDownloadActive.compareAndSet(false, true)) {
+                    result.error("busy", null, null)
+                    return
+                }
+                worker.execute {
+                    try {
+                        AppUpdater.downloadAndCommitInstall(
+                            context = applicationContext,
+                            downloadUrl = downloadUrl,
+                            expectedSha256 = expectedSha256,
+                            expectedSize = expectedSize,
+                            onProgress = { pct, received, total ->
+                                runOnUiThread {
+                                    updaterEventsChannel?.invokeMethod(
+                                        "progress",
+                                        mapOf("percent" to pct, "downloaded" to received, "total" to total)
+                                    )
+                                }
+                            }
+                        )
+                        runOnUiThread { result.success("installing") }
+                    } catch (_: SecurityException) {
+                        runOnUiThread { result.error("sha256_mismatch", null, null) }
+                    } catch (e: Exception) {
+                        runOnUiThread { result.error("download_failed", e.message, null) }
+                    } finally {
+                        updateDownloadActive.set(false)
+                    }
+                }
+            }
+            else -> result.notImplemented()
+        }
+    }
+
     private fun launchDeleteIntentSenderAndAwait(sender: IntentSender): Boolean {
         val job = transfers.current ?: return false
         val latch = CountDownLatch(1)
@@ -1465,9 +1637,14 @@ class MainActivity : FlutterActivity() {
         pendingDeleteLatch?.countDown()
         pendingDeleteLatch = null
         vaultEventsChannel = null
+        updaterEventsChannel = null
         if (screenReceiverRegistered) {
             runCatching { unregisterReceiver(screenOffReceiver) }
             screenReceiverRegistered = false
+        }
+        if (updateReceiverRegistered) {
+            runCatching { unregisterReceiver(updateInstallReceiver) }
+            updateReceiverRegistered = false
         }
         super.onDestroy()
     }

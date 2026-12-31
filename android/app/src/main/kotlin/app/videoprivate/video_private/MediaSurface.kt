@@ -104,6 +104,7 @@ private class MediaSurface(
         diagnostics.breadcrumb("MEDIA3_EXO_BUILT id=$id")
         surface = PlayerView(context).apply {
             useController = false
+            setShutterBackgroundColor(0xFF0C0E12.toInt())
             (videoSurfaceView as? SurfaceView)?.setSecure(true)
             player = exo
         }
@@ -326,6 +327,7 @@ private class MediaSurface(
         handler.removeCallbacks(ticker)
         channel.setMethodCallHandler(null)
         surface.keepScreenOn = false
+        (surface.videoSurfaceView as? SurfaceView)?.visibility = View.GONE
         surface.player = null
         exo.removeListener(this)
         exo.release()
