@@ -67,7 +67,9 @@ final _router = Provider((ref) {
       final onAuth = state.matchedLocation == '/auth';
       if (!auth.isUnlocked) return onAuth ? null : '/auth';
       if (onAuth) return '/';
-      if (state.matchedLocation == '/play' && state.extra is! LocalVideo) {
+      if (state.matchedLocation == '/play' &&
+          state.extra is! LocalVideo &&
+          state.extra is! PlaybackRequest) {
         return '/';
       }
       if (state.matchedLocation == '/nas-browse' && state.extra is! NasServer) {
@@ -91,7 +93,18 @@ final _router = Provider((ref) {
       ),
       GoRoute(
         path: '/play',
-        builder: (_, state) => PlayerPage(file: state.extra! as LocalVideo),
+        builder: (_, state) {
+          final extra = state.extra;
+          if (extra is PlaybackRequest) {
+            return PlayerPage(
+              file: extra.initial,
+              queue: extra.queue,
+              initialIndex: extra.initialIndex,
+              resolveEntry: extra.resolveEntry,
+            );
+          }
+          return PlayerPage(file: extra! as LocalVideo);
+        },
       ),
     ],
   );

@@ -10,6 +10,7 @@ import '../library/library.dart';
 class VaultState {
   const VaultState({
     this.items = const [],
+    this.folders = const [],
     this.thumbnails = const {},
     this.loading = false,
     this.busyMessage,
@@ -17,6 +18,7 @@ class VaultState {
   });
 
   final List<VaultItem> items;
+  final List<String> folders;
   final Map<String, Uint8List> thumbnails;
   final bool loading;
   final String? busyMessage;
@@ -24,6 +26,7 @@ class VaultState {
 
   VaultState copyWith({
     List<VaultItem>? items,
+    List<String>? folders,
     Map<String, Uint8List>? thumbnails,
     bool? loading,
     String? busyMessage,
@@ -32,6 +35,7 @@ class VaultState {
     bool clearPicker = false,
   }) => VaultState(
     items: items ?? this.items,
+    folders: folders ?? this.folders,
     thumbnails: thumbnails ?? this.thumbnails,
     loading: loading ?? this.loading,
     busyMessage: clearBusy ? null : (busyMessage ?? this.busyMessage),
@@ -81,8 +85,9 @@ class VaultController extends Notifier<VaultState> {
     state = state.copyWith(loading: true);
     try {
       final items = await _service.listItems(sid);
+      final folders = await _service.listVaultFolders(sid);
       if (!_isCurrent(sid) || refreshId != _refreshId) return;
-      state = state.copyWith(items: items, loading: false);
+      state = state.copyWith(items: items, folders: folders, loading: false);
       for (final item in items) {
         if (item.hasThumbnail && !state.thumbnails.containsKey(item.id)) {
           unawaited(_loadThumbnail(sid, item.id));
@@ -334,5 +339,127 @@ class VaultController extends Notifier<VaultState> {
     final outcomes = await _service.reconcilePendingDeleteRequests(sid);
     if (ref.mounted) await refresh();
     return outcomes;
+  }
+
+  Future<VaultItem?> renameItem(VaultItem item, String newName) async {
+    final auth = ref.read(authProvider);
+    final sid = auth.sessionId;
+    if (!auth.isUnlocked || sid == null || state.busyMessage != null) {
+      return null;
+    }
+    try {
+      final updated = await _service.renameVaultItem(
+        sessionId: sid,
+        itemId: item.id,
+        newName: newName,
+      );
+      if (!_isCurrent(sid)) return null;
+      state = state.copyWith(
+        items: [
+          for (final row in state.items) row.id == item.id ? updated : row,
+        ],
+      );
+      return updated;
+    } on VaultException catch (e) {
+      if (!_isCurrent(sid)) return null;
+      if (e.code == 'locked') {
+        await ref.read(authProvider.notifier).lockNow();
+      }
+      rethrow;
+    }
+  }
+
+  Future<int> deleteVaultItems(List<String> itemIds) async {
+    final auth = ref.read(authProvider);
+    final sid = auth.sessionId;
+    if (!auth.isUnlocked ||
+        sid == null ||
+        state.busyMessage != null ||
+        itemIds.isEmpty) {
+      return 0;
+    }
+    state = state.copyWith(busyMessage: '正在从当前私密库删除已选加密视频…');
+    try {
+      final count = await _service.deleteVaultItems(
+        sessionId: sid,
+        itemIds: itemIds,
+      );
+      if (!_isCurrent(sid)) return 0;
+      final removed = itemIds.toSet();
+      final nextThumbs = Map<String, Uint8List>.from(state.thumbnails)
+        ..removeWhere((k, _) => removed.contains(k));
+      state = state.copyWith(
+        items: state.items
+            .where((e) => !removed.contains(e.id))
+            .toList(growable: false),
+        thumbnails: nextThumbs,
+        clearBusy: true,
+      );
+      await refresh();
+      return count;
+    } on VaultException catch (e) {
+      if (!_isCurrent(sid)) return 0;
+      state = state.copyWith(clearBusy: true);
+      if (e.code == 'locked') {
+        await ref.read(authProvider.notifier).lockNow();
+      }
+      rethrow;
+    } catch (_) {
+      if (!_isCurrent(sid)) return 0;
+      state = state.copyWith(clearBusy: true);
+      rethrow;
+    }
+  }
+
+  Future<bool> createFolder(String name) async {
+    final sid = ref.read(authProvider).sessionId;
+    if (sid == null) return false;
+    final folders = await _service.createVaultFolder(
+      sessionId: sid,
+      name: name,
+    );
+    if (!_isCurrent(sid)) return false;
+    state = state.copyWith(folders: folders);
+    return true;
+  }
+
+  Future<bool> renameFolder(String oldName, String newName) async {
+    final sid = ref.read(authProvider).sessionId;
+    if (sid == null) return false;
+    final folders = await _service.renameVaultFolder(
+      sessionId: sid,
+      oldName: oldName,
+      newName: newName,
+    );
+    if (!_isCurrent(sid)) return false;
+    state = state.copyWith(folders: folders);
+    await refresh();
+    return true;
+  }
+
+  Future<bool> deleteFolder(String name) async {
+    final sid = ref.read(authProvider).sessionId;
+    if (sid == null) return false;
+    final folders = await _service.deleteVaultFolder(
+      sessionId: sid,
+      name: name,
+    );
+    if (!_isCurrent(sid)) return false;
+    state = state.copyWith(folders: folders);
+    await refresh();
+    return true;
+  }
+
+  Future<int> moveItemsToFolder(List<String> itemIds, String folderName) async {
+    final sid = ref.read(authProvider).sessionId;
+    if (sid == null || itemIds.isEmpty) return 0;
+    final moved = await _service.moveVaultItemsToFolder(
+      sessionId: sid,
+      itemIds: itemIds,
+      folderName: folderName,
+    );
+    if (!_isCurrent(sid)) return 0;
+    await refresh();
+    return moved;
   }
 }

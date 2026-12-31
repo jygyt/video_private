@@ -296,6 +296,20 @@ class _AuthGatePageState extends ConsumerState<AuthGatePage> {
           onPressed: auth.busy ? null : _submitUnlock,
           child: Text(auth.busy ? '正在校验…' : '解锁进入'),
         ),
+        if (auth.biometricEnabled) ...[
+          const SizedBox(height: 12),
+          OutlinedButton.icon(
+            key: const Key('login_biometric_btn'),
+            onPressed: auth.busy
+                ? null
+                : () {
+                    setState(() => _localError = null);
+                    ref.read(authProvider.notifier).unlockWithBiometric();
+                  },
+            icon: const Icon(Icons.fingerprint_rounded),
+            label: const Text('使用指纹 / 面容解锁'),
+          ),
+        ],
       ],
     );
   }

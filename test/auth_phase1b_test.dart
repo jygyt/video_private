@@ -37,6 +37,9 @@ class FakeVaultService implements VaultService {
   int reconcileCalls = 0;
   int pendingShares = 0;
   int importSharesCalls = 0;
+  bool biometricAvailable = false;
+  bool biometricEnabled = false;
+  bool biometricInvalidated = false;
   String? debugCrashText;
   VaultItem? nextImportedItem;
   VaultHealthReport nextHealthReport = const VaultHealthReport(
@@ -50,6 +53,7 @@ class FakeVaultService implements VaultService {
   VaultDeleteOutcome? nextDeleteOutcome;
   List<VaultDeleteOutcome> nextReconcileOutcomes = const [];
   final List<VaultItem> vaultItems = [];
+  final Set<String> vaultFolders = <String>{};
   final Map<String, Uint8List> thumbnails = {};
   final List<String> revokedStreams = [];
   void Function()? _onScreenLocked;
@@ -176,6 +180,44 @@ class FakeVaultService implements VaultService {
   @override
   Future<bool> verifySession(String sessionId) async =>
       _sessionId != null && _sessionId == sessionId;
+
+  @override
+  Future<BiometricStatus> biometricStatus() async => BiometricStatus(
+    available: biometricAvailable,
+    enabled: biometricAvailable && biometricEnabled,
+  );
+
+  @override
+  Future<bool> enableBiometric(String sessionId) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    if (!biometricAvailable) throw const VaultException('biometric_error');
+    biometricEnabled = true;
+    biometricInvalidated = false;
+    return true;
+  }
+
+  @override
+  Future<bool> disableBiometric(String sessionId) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    biometricEnabled = false;
+    return true;
+  }
+
+  @override
+  Future<VaultSnapshot> unlockWithBiometric() async {
+    if (!biometricEnabled) throw const VaultException('biometric_disabled');
+    if (biometricInvalidated) {
+      biometricEnabled = false;
+      throw const VaultException('biometric_invalidated');
+    }
+    _activeRole = 'real';
+    _sessionId = 'session-${++_sessionCounter}';
+    return _snapshot();
+  }
 
   @override
   Future<List<VaultItem>> listItems(String sessionId) async {
@@ -327,6 +369,132 @@ class FakeVaultService implements VaultService {
     }
     reconcileCalls++;
     return nextReconcileOutcomes;
+  }
+
+  @override
+  Future<VaultItem> renameVaultItem({
+    required String sessionId,
+    required String itemId,
+    required String newName,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    final cleaned = newName.trim();
+    if (cleaned.isEmpty) throw const VaultException('invalid_argument');
+    final idx = vaultItems.indexWhere((e) => e.id == itemId);
+    if (idx < 0) throw const VaultException('not_found');
+    final cur = vaultItems[idx];
+    final nextName = cleaned.contains('.') || cur.ext.isEmpty
+        ? cleaned
+        : '$cleaned.${cur.ext}';
+    final updated = cur.copyWith(name: nextName);
+    vaultItems[idx] = updated;
+    return updated;
+  }
+
+  @override
+  Future<int> deleteVaultItems({
+    required String sessionId,
+    required List<String> itemIds,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    final set = itemIds.toSet();
+    final before = vaultItems.length;
+    vaultItems.removeWhere((e) => set.contains(e.id));
+    for (final id in set) {
+      thumbnails.remove(id);
+    }
+    return before - vaultItems.length;
+  }
+
+  @override
+  Future<List<String>> listVaultFolders(String sessionId) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    final all = <String>{
+      ...vaultFolders,
+      for (final item in vaultItems)
+        if (item.folder.isNotEmpty) item.folder,
+    }.toList()..sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
+    return all;
+  }
+
+  @override
+  Future<List<String>> createVaultFolder({
+    required String sessionId,
+    required String name,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    final clean = name.trim();
+    if (clean.isEmpty) throw const VaultException('invalid_argument');
+    vaultFolders.add(clean);
+    return listVaultFolders(sessionId);
+  }
+
+  @override
+  Future<List<String>> renameVaultFolder({
+    required String sessionId,
+    required String oldName,
+    required String newName,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    final cleanNew = newName.trim();
+    if (cleanNew.isEmpty) throw const VaultException('invalid_argument');
+    vaultFolders.remove(oldName);
+    vaultFolders.add(cleanNew);
+    for (var i = 0; i < vaultItems.length; i++) {
+      if (vaultItems[i].folder == oldName) {
+        vaultItems[i] = vaultItems[i].copyWith(folder: cleanNew);
+      }
+    }
+    return listVaultFolders(sessionId);
+  }
+
+  @override
+  Future<List<String>> deleteVaultFolder({
+    required String sessionId,
+    required String name,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    vaultFolders.remove(name);
+    for (var i = 0; i < vaultItems.length; i++) {
+      if (vaultItems[i].folder == name) {
+        vaultItems[i] = vaultItems[i].copyWith(folder: '');
+      }
+    }
+    return listVaultFolders(sessionId);
+  }
+
+  @override
+  Future<int> moveVaultItemsToFolder({
+    required String sessionId,
+    required List<String> itemIds,
+    required String folderName,
+  }) async {
+    if (_sessionId == null || _sessionId != sessionId) {
+      throw const VaultException('locked');
+    }
+    final clean = folderName.trim();
+    if (clean.isNotEmpty) vaultFolders.add(clean);
+    final ids = itemIds.toSet();
+    var moved = 0;
+    for (var i = 0; i < vaultItems.length; i++) {
+      if (ids.contains(vaultItems[i].id)) {
+        vaultItems[i] = vaultItems[i].copyWith(folder: clean);
+        moved++;
+      }
+    }
+    return moved;
   }
 
   @override

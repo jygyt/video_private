@@ -4,6 +4,7 @@ import android.Manifest
 import android.app.Activity
 import android.app.PictureInPictureParams
 import android.content.BroadcastReceiver
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -17,6 +18,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.provider.Settings
 import android.view.WindowManager
@@ -24,6 +26,7 @@ import app.videoprivate.video_private.nas.NasProtocol
 import app.videoprivate.video_private.nas.NasServerConfig
 import app.videoprivate.video_private.nas.NasSubtitleRef
 import app.videoprivate.video_private.nas.UntrustedCertificateException
+import app.videoprivate.video_private.vault.AndroidBiometricGate
 import app.videoprivate.video_private.vault.AndroidSourceFileAccessor
 import app.videoprivate.video_private.vault.DebugCrashDiagnostics
 import app.videoprivate.video_private.vault.DeleteStatus
@@ -35,6 +38,7 @@ import app.videoprivate.video_private.vault.LocalVideoScanner
 import app.videoprivate.video_private.vault.M3u8Parser
 import app.videoprivate.video_private.vault.M3u8PlaylistInputStream
 import app.videoprivate.video_private.vault.ReturnedPickerResult
+import app.videoprivate.video_private.vault.SystemPickerRouter
 import app.videoprivate.video_private.vault.UnlockOutcomeKind
 import app.videoprivate.video_private.vault.VaultAppRuntime
 import app.videoprivate.video_private.vault.VaultAppRuntimeHolder
@@ -173,13 +177,7 @@ class MainActivity : FlutterActivity() {
                     pendingPick = result
                     val all = call.argument<Boolean>("all") == true
                     diagnostics.breadcrumb("PICK_LAUNCH all=$all")
-                    val request = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                        addCategory(Intent.CATEGORY_OPENABLE)
-                        type = if (all) "*/*" else "video/*"
-                        putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-                        putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                    }
+                    val request = buildSafePickerIntent(all = all, allowMultiple = true, persistable = false)
                     try {
                         startActivityForResult(request, OPEN_VIDEO)
                     } catch (t: Throwable) {
@@ -553,6 +551,12 @@ class MainActivity : FlutterActivity() {
                         val item = vaultManager.getVaultItem(sessionId, itemId)
                         val safeName = VaultSessionManager.sanitizeExportFileName(item.displayName, item.ext)
                         val mime = item.mime.ifBlank { "application/octet-stream" }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+                            SystemPickerRouter.shouldAvoidDocumentsUi(Build.BRAND, Build.MANUFACTURER)
+                        ) {
+                            exportDirectToDownloads(sessionId, itemId, safeName, mime, result)
+                            return@execute
+                        }
                         runOnUiThread {
                             pendingVaultExport = PendingExportRequest(sessionId, itemId, result)
                             val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
@@ -627,6 +631,72 @@ class MainActivity : FlutterActivity() {
                         val valid = vaultManager.isSessionValid(sessionId)
                         runOnUiThread { result.success(valid) }
                     }
+                    "biometricStatus" -> {
+                        val gate = AndroidBiometricGate(noBackupFilesDir)
+                        val available = gate.isAvailable(this@MainActivity)
+                        val enabled = gate.isEnabled(this@MainActivity)
+                        runOnUiThread {
+                            result.success(mapOf("available" to available, "enabled" to enabled))
+                        }
+                    }
+                    "enableBiometric" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val payload = vaultManager.exportActiveBiometricPayload(sessionId)
+                        val gate = AndroidBiometricGate(noBackupFilesDir)
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) {
+                                payload.wipe()
+                                result.error("biometric_cancelled", null, null)
+                                return@runOnUiThread
+                            }
+                            gate.authenticateAndWrap(this@MainActivity, payload) { res ->
+                                res.fold(
+                                    onSuccess = { result.success(true) },
+                                    onFailure = { err ->
+                                        val code = err.message?.takeIf { it.startsWith("biometric_") }
+                                            ?: "biometric_error"
+                                        result.error(code, null, null)
+                                    }
+                                )
+                            }
+                        }
+                    }
+                    "disableBiometric" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        if (!vaultManager.isSessionValid(sessionId)) throw SecurityException("Locked")
+                        AndroidBiometricGate(noBackupFilesDir).clearAll()
+                        runOnUiThread { result.success(true) }
+                    }
+                    "unlockWithBiometric" -> {
+                        val gate = AndroidBiometricGate(noBackupFilesDir)
+                        runOnUiThread {
+                            if (isFinishing || isDestroyed) {
+                                result.error("biometric_cancelled", null, null)
+                                return@runOnUiThread
+                            }
+                            gate.authenticateAndUnwrap(this@MainActivity) { res ->
+                                res.fold(
+                                    onSuccess = { payload ->
+                                        vaultWorker.execute {
+                                            try {
+                                                val snap = vaultManager.activateBiometricSlot(payload).toMap()
+                                                runOnUiThread { result.success(snap) }
+                                            } catch (_: Exception) {
+                                                payload.wipe()
+                                                gate.clearAll()
+                                                runOnUiThread { result.error("biometric_invalidated", null, null) }
+                                            }
+                                        }
+                                    },
+                                    onFailure = { err ->
+                                        val code = err.message?.takeIf { it.startsWith("biometric_") }
+                                            ?: "biometric_error"
+                                        result.error(code, null, null)
+                                    }
+                                )
+                            }
+                        }
+                    }
                     "pickerRecovery" -> {
                         val sid = call.argument<String>("sessionId").orEmpty()
                         val recovery = vaultManager.pickerRecovery(sid, returnedPicker.get())
@@ -682,6 +752,37 @@ class MainActivity : FlutterActivity() {
                         val itemIds = call.argument<List<String>>("itemIds").orEmpty()
                         val deleted = vaultManager.deleteVaultItems(sessionId, itemIds)
                         runOnUiThread { result.success(deleted) }
+                    }
+                    "listVaultFolders" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val folders = vaultManager.listVaultFolders(sessionId)
+                        runOnUiThread { result.success(folders) }
+                    }
+                    "createVaultFolder" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val name = call.argument<String>("name") ?: ""
+                        val folders = vaultManager.createVaultFolder(sessionId, name)
+                        runOnUiThread { result.success(folders) }
+                    }
+                    "renameVaultFolder" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val oldName = call.argument<String>("oldName") ?: ""
+                        val newName = call.argument<String>("newName") ?: ""
+                        val folders = vaultManager.renameVaultFolder(sessionId, oldName, newName)
+                        runOnUiThread { result.success(folders) }
+                    }
+                    "deleteVaultFolder" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val name = call.argument<String>("name") ?: ""
+                        val folders = vaultManager.deleteVaultFolder(sessionId, name)
+                        runOnUiThread { result.success(folders) }
+                    }
+                    "moveVaultItemsToFolder" -> {
+                        val sessionId = call.argument<String>("sessionId") ?: ""
+                        val itemIds = call.argument<List<String>>("itemIds").orEmpty()
+                        val folderName = call.argument<String>("folderName") ?: ""
+                        val moved = vaultManager.moveVaultItemsToFolder(sessionId, itemIds, folderName)
+                        runOnUiThread { result.success(moved) }
                     }
                     "readThumbnail" -> {
                         val sessionId = call.argument<String>("sessionId") ?: ""
@@ -861,14 +962,24 @@ class MainActivity : FlutterActivity() {
             val items = uris.filter { it.scheme == "content" }.mapNotNull { uri ->
                 runCatching {
                     val columns = arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE)
-                    contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
-                        if (!cursor.moveToFirst()) return@use null
-                        mapOf(
-                            "uri" to uri.toString(),
-                            "name" to (cursor.getString(0) ?: "本地视频"),
-                            "size" to if (cursor.isNull(1)) null else cursor.getLong(1)
-                        )
+                    var displayName: String? = null
+                    var fileSize: Long? = null
+                    runCatching {
+                        contentResolver.query(uri, columns, null, null, null)?.use { cursor ->
+                            if (cursor.moveToFirst()) {
+                                val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                                val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                                if (nameIdx >= 0 && !cursor.isNull(nameIdx)) displayName = cursor.getString(nameIdx)
+                                if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) fileSize = cursor.getLong(sizeIdx)
+                            }
+                        }
                     }
+                    val fallbackName = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { null } ?: "本地视频"
+                    mapOf(
+                        "uri" to uri.toString(),
+                        "name" to (displayName?.ifBlank { null } ?: fallbackName),
+                        "size" to fileSize
+                    )
                 }.getOrNull()
             }
             runOnUiThread {
@@ -880,22 +991,107 @@ class MainActivity : FlutterActivity() {
         }
     }
 
+    private fun buildSafePickerIntent(all: Boolean, allowMultiple: Boolean, persistable: Boolean): Intent {
+        val mime = if (all) "*/*" else "video/*"
+        if (SystemPickerRouter.shouldAvoidDocumentsUi(Build.BRAND, Build.MANUFACTURER)) {
+            val probe = Intent(Intent.ACTION_GET_CONTENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = mime
+            }
+            val resolved = runCatching {
+                packageManager.queryIntentActivities(probe, 0)
+                    .mapNotNull { it.activityInfo?.packageName }
+            }.getOrDefault(emptyList())
+            val safePackages = SystemPickerRouter.selectSafePackages(resolved, all = all)
+            if (safePackages.isNotEmpty()) {
+                fun makeTargeted(pkg: String) = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = mime
+                    setPackage(pkg)
+                    if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                }
+                if (safePackages.size == 1) {
+                    return makeTargeted(safePackages.first())
+                }
+                val primary = makeTargeted(safePackages.first())
+                val extras = safePackages.drop(1).map { makeTargeted(it) }.toTypedArray()
+                return Intent.createChooser(primary, if (all) "选择文件" else "选择视频").apply {
+                    putExtra(Intent.EXTRA_INITIAL_INTENTS, extras)
+                }
+            }
+        }
+        return Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = mime
+            putExtra(Intent.EXTRA_LOCAL_ONLY, true)
+            if (allowMultiple) putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+            var flags = Intent.FLAG_GRANT_READ_URI_PERMISSION
+            if (persistable) {
+                flags = flags or Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
+            }
+            addFlags(flags)
+        }
+    }
+
+    private fun exportDirectToDownloads(
+        sessionId: String,
+        itemId: String,
+        safeName: String,
+        mime: String,
+        result: MethodChannel.Result
+    ) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) {
+            runOnUiThread { result.error("export_failed", null, null) }
+            return
+        }
+        val values = ContentValues().apply {
+            put(MediaStore.MediaColumns.DISPLAY_NAME, safeName)
+            put(MediaStore.MediaColumns.MIME_TYPE, mime)
+            put(MediaStore.MediaColumns.RELATIVE_PATH, "${Environment.DIRECTORY_DOWNLOADS}/VideoPrivateExport")
+            put(MediaStore.MediaColumns.IS_PENDING, 1)
+        }
+        val targetUri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+        if (targetUri == null) {
+            runOnUiThread { result.error("export_failed", null, null) }
+            return
+        }
+        try {
+            val res = transfers.begin(sessionId).use { job ->
+                vaultManager.exportDecrypted(
+                    sessionId = sessionId,
+                    itemId = itemId,
+                    outputSupplier = {
+                        contentResolver.openOutputStream(targetUri, "w")
+                            ?: throw IllegalStateException("Cannot open export target")
+                    },
+                    readbackInputSupplier = {
+                        runCatching { contentResolver.openInputStream(targetUri) }.getOrNull()
+                    },
+                    onProgress = job::report
+                )
+            }
+            val publish = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            contentResolver.update(targetUri, publish, null, null)
+            val map = res.toMap()
+            runOnUiThread { result.success(map) }
+        } catch (e: SecurityException) {
+            runCatching { contentResolver.delete(targetUri, null, null) }
+            runOnUiThread { result.error("locked", null, null) }
+        } catch (_: Exception) {
+            runCatching { contentResolver.delete(targetUri, null, null) }
+            runOnUiThread { result.error("export_failed", null, null) }
+        }
+    }
+
     private fun launchVaultPicker(req: PendingImportRequest, all: Boolean) {
         if (!vaultManager.isSessionValid(req.sessionId)) {
             pendingVaultImport = null
             req.reply.error("locked", null, null)
             return
         }
-        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-            addCategory(Intent.CATEGORY_OPENABLE)
-            type = if (all) "*/*" else "video/*"
-            putExtra(Intent.EXTRA_LOCAL_ONLY, true)
-            addFlags(
-                Intent.FLAG_GRANT_READ_URI_PERMISSION or
-                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
-                    Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
-            )
-        }
+        val intent = buildSafePickerIntent(all = all, allowMultiple = false, persistable = true)
         try {
             diagnostics.breadcrumb("VAULT_IMPORT_LAUNCH all=$all")
             startActivityForResult(intent, IMPORT_VAULT_VIDEO)
@@ -914,7 +1110,9 @@ class MainActivity : FlutterActivity() {
         val requestId = req?.requestId ?: restoredPickerId ?: return
         pendingVaultImport = null
         restoredPickerId = null
-        val uri = data?.data?.takeIf {
+        val pickedUri = data?.data
+            ?: data?.clipData?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.uri
+        val uri = pickedUri?.takeIf {
             resultCode == Activity.RESULT_OK && it.scheme == "content" && !it.authority.isNullOrEmpty()
         }
         if (req == null || !vaultManager.isSessionValid(req.sessionId)) {
@@ -1197,14 +1395,14 @@ class MainActivity : FlutterActivity() {
                     }
                     else -> runOnUiThread { result.notImplemented() }
                 }
-            } catch (cert: UntrustedCertificateException) {
-                runOnUiThread { result.error("untrusted_cert", cert.certSha256Hex, null) }
-            } catch (_: SecurityException) {
-                runOnUiThread { result.error("locked", null, null) }
-            } catch (arg: IllegalArgumentException) {
-                runOnUiThread { result.error("invalid_argument", arg.message, null) }
-            } catch (_: Throwable) {
-                runOnUiThread { result.error("nas_error", null, null) }
+            } catch (t: Throwable) {
+                val cert = UntrustedCertificateException.findInCauseChain(t)
+                when {
+                    cert != null -> runOnUiThread { result.error("untrusted_cert", cert.certSha256Hex, null) }
+                    t is SecurityException -> runOnUiThread { result.error("locked", null, null) }
+                    t is IllegalArgumentException -> runOnUiThread { result.error("invalid_argument", t.message, null) }
+                    else -> runOnUiThread { result.error("nas_error", null, null) }
+                }
             }
         }
     }

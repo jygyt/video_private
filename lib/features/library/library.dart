@@ -43,6 +43,28 @@ class LocalVideo {
   }
 }
 
+class PlaybackQueueEntry {
+  const PlaybackQueueEntry({required this.id, required this.name, this.video});
+
+  final String id;
+  final String name;
+  final LocalVideo? video;
+}
+
+class PlaybackRequest {
+  const PlaybackRequest({
+    required this.initial,
+    this.queue = const [],
+    this.initialIndex = 0,
+    this.resolveEntry,
+  });
+
+  final LocalVideo initial;
+  final List<PlaybackQueueEntry> queue;
+  final int initialIndex;
+  final Future<LocalVideo?> Function(PlaybackQueueEntry entry)? resolveEntry;
+}
+
 class StorageAccessService {
   static const _channel = MethodChannel('vp/files');
 

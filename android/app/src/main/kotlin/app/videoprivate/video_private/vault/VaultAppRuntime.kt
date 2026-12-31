@@ -33,7 +33,10 @@ object ExternalFilePathGuard {
 class VaultAppRuntimeHolder(
     val noBackupRoot: File,
     val diagnostics: DebugCrashDiagnostics? = null,
-    val vaultManager: VaultSessionManager = VaultSessionManager(noBackupRoot)
+    val vaultManager: VaultSessionManager = VaultSessionManager(
+        noBackupRoot = noBackupRoot,
+        onBiometricInvalidated = { AndroidBiometricGate(noBackupRoot).clearAll() }
+    )
 ) {
     val vaultWorker: ExecutorService = Executors.newFixedThreadPool(4)
     val ioWorker: ExecutorService = Executors.newSingleThreadExecutor()

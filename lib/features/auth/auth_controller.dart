@@ -16,6 +16,8 @@ class AuthState {
     this.sessionId,
     this.role,
     this.pendingShareCount = 0,
+    this.biometricAvailable = false,
+    this.biometricEnabled = false,
     this.privacyVeil = false,
     this.busy = false,
     this.errorMessage,
@@ -27,6 +29,8 @@ class AuthState {
   final String? sessionId;
   final String? role;
   final int pendingShareCount;
+  final bool biometricAvailable;
+  final bool biometricEnabled;
   final bool privacyVeil;
   final bool busy;
   final String? errorMessage;
@@ -41,6 +45,8 @@ class AuthState {
     bool clearSession = false,
     String? role,
     int? pendingShareCount,
+    bool? biometricAvailable,
+    bool? biometricEnabled,
     bool? privacyVeil,
     bool? busy,
     String? errorMessage,
@@ -52,6 +58,8 @@ class AuthState {
     sessionId: clearSession ? null : (sessionId ?? this.sessionId),
     role: clearSession ? null : (role ?? this.role),
     pendingShareCount: pendingShareCount ?? this.pendingShareCount,
+    biometricAvailable: biometricAvailable ?? this.biometricAvailable,
+    biometricEnabled: biometricEnabled ?? this.biometricEnabled,
     privacyVeil: privacyVeil ?? this.privacyVeil,
     busy: busy ?? this.busy,
     errorMessage: clearError ? null : (errorMessage ?? this.errorMessage),
@@ -106,14 +114,23 @@ class AuthController extends Notifier<AuthState> {
     return const AuthState(phase: AuthPhase.loading);
   }
 
+  Future<BiometricStatus> _readBiometricSafe() async {
+    try {
+      return await _service.biometricStatus();
+    } catch (_) {
+      return const BiometricStatus();
+    }
+  }
+
   Future<void> bootstrap({bool force = false}) async {
     if (_bootstrapped && !force) return;
     _bootstrapped = true;
     try {
       final snap = await _service.status();
       final shares = await _service.pendingShareCount();
+      final bio = await _readBiometricSafe();
       if (!ref.mounted) return;
-      _applySnapshot(snap, pendingShareCount: shares);
+      _applySnapshot(snap, pendingShareCount: shares, biometric: bio);
     } catch (_) {
       if (!ref.mounted) return;
       state = state.copyWith(
@@ -166,8 +183,9 @@ class AuthController extends Notifier<AuthState> {
       switch (res.outcome) {
         case VaultUnlockResult.success:
           final shares = await _service.pendingShareCount();
+          final bio = await _readBiometricSafe();
           if (!ref.mounted) return false;
-          _applySnapshot(res.snapshot, pendingShareCount: shares);
+          _applySnapshot(res.snapshot, pendingShareCount: shares, biometric: bio);
           return true;
         case VaultUnlockResult.invalid:
           state = state.copyWith(
@@ -196,6 +214,73 @@ class AuthController extends Notifier<AuthState> {
     }
   }
 
+  Future<bool> unlockWithBiometric() async {
+    if (state.busy || !state.biometricEnabled) return false;
+    state = state.copyWith(busy: true, clearError: true);
+    try {
+      final snap = await _service.unlockWithBiometric();
+      final shares = await _service.pendingShareCount();
+      final bio = await _readBiometricSafe();
+      if (!ref.mounted) return false;
+      _backgroundedAt = null;
+      _applySnapshot(snap, pendingShareCount: shares, biometric: bio);
+      return state.isUnlocked;
+    } on VaultException catch (e) {
+      if (!ref.mounted) return false;
+      if (e.code == 'biometric_invalidated' || e.code == 'biometric_disabled') {
+        state = state.copyWith(
+          busy: false,
+          biometricEnabled: false,
+          errorMessage: '检测到系统生物特征或密钥变化，已自动停用快捷解锁，请改用密码登录。',
+        );
+      } else if (e.code == 'biometric_cancelled') {
+        state = state.copyWith(busy: false, clearError: true);
+      } else {
+        state = state.copyWith(
+          busy: false,
+          errorMessage: '生物识别验证未通过，请改用密码登录。',
+        );
+      }
+      return false;
+    } catch (_) {
+      if (!ref.mounted) return false;
+      state = state.copyWith(busy: false, errorMessage: '生物识别解锁失败，请改用密码登录。');
+      return false;
+    }
+  }
+
+  Future<String?> setBiometricEnabled(bool enable) async {
+    final sid = state.sessionId;
+    if (!state.isUnlocked || sid == null) {
+      await lockNow();
+      return '会话已锁定，请重新登录。';
+    }
+    try {
+      if (enable) {
+        await runWithSystemPicker(() => _service.enableBiometric(sid));
+      } else {
+        await _service.disableBiometric(sid);
+      }
+      final bio = await _readBiometricSafe();
+      if (!ref.mounted) return null;
+      state = state.copyWith(
+        biometricAvailable: bio.available,
+        biometricEnabled: bio.enabled,
+      );
+      return null;
+    } on VaultException catch (e) {
+      if (!ref.mounted) return null;
+      if (e.code == 'locked') {
+        await lockNow();
+        return '会话已过期，请重新登录。';
+      }
+      if (e.code == 'biometric_cancelled') return null;
+      return '设置生物识别快捷解锁失败，请确认手机已录入强生物特征。';
+    } catch (_) {
+      return '设置生物识别快捷解锁失败，请重试。';
+    }
+  }
+
   Future<String?> changePassword({
     required String currentPassword,
     required String newPassword,
@@ -211,8 +296,9 @@ class AuthController extends Notifier<AuthState> {
         currentPassword: currentPassword,
         newPassword: newPassword,
       );
+      final bio = await _readBiometricSafe();
       if (!ref.mounted) return null;
-      _applySnapshot(snap);
+      _applySnapshot(snap, biometric: bio);
       return null;
     } on VaultException catch (e) {
       if (!ref.mounted) return '修改失败';
@@ -268,8 +354,9 @@ class AuthController extends Notifier<AuthState> {
         realPassword: realPassword,
         decoyPassword: decoyPassword,
       );
+      final bio = await _readBiometricSafe();
       if (!ref.mounted) return null;
-      _applySnapshot(snap);
+      _applySnapshot(snap, biometric: bio);
       return null;
     } on VaultException catch (e) {
       return switch (e.code) {
@@ -293,8 +380,9 @@ class AuthController extends Notifier<AuthState> {
         sessionId: sid,
         realPassword: realPassword,
       );
+      final bio = await _readBiometricSafe();
       if (!ref.mounted) return null;
-      _applySnapshot(snap);
+      _applySnapshot(snap, biometric: bio);
       return null;
     } on VaultException catch (e) {
       return switch (e.code) {
@@ -343,8 +431,9 @@ class AuthController extends Notifier<AuthState> {
     }
     try {
       final snap = await _service.lock();
+      final bio = await _readBiometricSafe();
       if (!ref.mounted) return;
-      _applySnapshot(snap, keepVeil: keepVeil);
+      _applySnapshot(snap, keepVeil: keepVeil, biometric: bio);
     } catch (_) {
       // Session is already invalidated in Flutter state.
     }
@@ -443,6 +532,7 @@ class AuthController extends Notifier<AuthState> {
     VaultSnapshot snap, {
     bool? keepVeil,
     int? pendingShareCount,
+    BiometricStatus? biometric,
   }) {
     final phase = switch (snap.storeStatus) {
       VaultStoreStatus.uninitialized => AuthPhase.uninitialized,
@@ -460,6 +550,8 @@ class AuthController extends Notifier<AuthState> {
       clearSession: phase != AuthPhase.unlocked,
       role: phase == AuthPhase.unlocked ? snap.role : null,
       pendingShareCount: pendingShareCount ?? state.pendingShareCount,
+      biometricAvailable: biometric?.available ?? state.biometricAvailable,
+      biometricEnabled: biometric?.enabled ?? state.biometricEnabled,
       privacyVeil: keepVeil ?? state.privacyVeil,
       busy: false,
       clearError: true,

@@ -3,6 +3,7 @@ package app.videoprivate.video_private.nas
 import java.io.Closeable
 import java.io.IOException
 import java.net.URI
+import java.security.cert.CertificateException
 
 enum class NasProtocol {
     WEBDAV,
@@ -81,7 +82,20 @@ data class NasMediaEntry(
 class UntrustedCertificateException(
     val certSha256Hex: String,
     message: String = "Untrusted or changed TLS certificate"
-) : IOException(message)
+) : CertificateException(message) {
+    companion object {
+        fun findInCauseChain(throwable: Throwable?): UntrustedCertificateException? {
+            var cur = throwable
+            var depth = 0
+            while (cur != null && depth < 12) {
+                if (cur is UntrustedCertificateException) return cur
+                cur = cur.cause
+                depth++
+            }
+            return null
+        }
+    }
+}
 
 object NasSecurityPolicy {
     fun validateServerEndpoint(

@@ -270,9 +270,7 @@ object WebDavHttpClient {
             rawSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
             rawSocket.soTimeout = READ_TIMEOUT_MS
             val socket: Socket = if (scheme == "https") {
-                val factory: SSLSocketFactory = buildPinningSslContext(server.trustedCertSha256)
-                    ?.socketFactory
-                    ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                val factory: SSLSocketFactory = buildSslContext(server.trustedCertSha256).socketFactory
                 val sslSock = factory.createSocket(rawSocket, host, port, true) as SSLSocket
                 sslSock.soTimeout = READ_TIMEOUT_MS
                 if (server.trustedCertSha256.isNullOrBlank()) {
@@ -428,14 +426,13 @@ object WebDavHttpClient {
         }
     }
 
-    private fun buildPinningSslContext(trustedCertSha256: String?): SSLContext? {
-        if (trustedCertSha256.isNullOrBlank()) return null
-        val expected = trustedCertSha256.lowercase().replace(":", "").trim()
+    private fun buildSslContext(trustedCertSha256: String?): SSLContext {
+        val expected = trustedCertSha256?.lowercase()?.replace(":", "")?.trim()?.takeIf { it.isNotEmpty() }
         val defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
             init(null as java.security.KeyStore?)
         }
         val systemTm = defaultTmf.trustManagers.filterIsInstance<X509TrustManager>().first()
-        val pinningTm = object : X509TrustManager {
+        val tm = object : X509TrustManager {
             override fun getAcceptedIssuers(): Array<X509Certificate> = systemTm.acceptedIssuers
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) =
                 systemTm.checkClientTrusted(chain, authType)
@@ -443,21 +440,31 @@ object WebDavHttpClient {
             override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {
                 val leaf = chain.firstOrNull() ?: throw CertificateException("Empty server certificate chain")
                 val actualSha = VprivFormat.toHex(MessageDigest.getInstance("SHA-256").digest(leaf.encoded))
-                if (actualSha == expected) return
-                // If certificate changed from pinned fingerprint, strictly reject so user must re-confirm!
-                throw UntrustedCertificateException(actualSha, "Pinned certificate fingerprint changed")
+                if (expected != null) {
+                    if (actualSha == expected) return
+                    // Pinned certificate changed: strictly reject and surface new fingerprint!
+                    throw UntrustedCertificateException(actualSha, "Pinned certificate fingerprint changed")
+                }
+                try {
+                    systemTm.checkServerTrusted(chain, authType)
+                } catch (_: CertificateException) {
+                    // Self-signed or non-system CA: surface exact leaf SHA-256 so user can verify & pin.
+                    throw UntrustedCertificateException(actualSha, "Self-signed or untrusted TLS certificate")
+                }
             }
         }
         return SSLContext.getInstance("TLS").apply {
-            init(null, arrayOf(pinningTm), SecureRandom())
+            init(null, arrayOf(tm), SecureRandom())
         }
     }
 
     private fun configureTls(conn: HttpsURLConnection, trustedCertSha256: String?) {
-        val ssl = buildPinningSslContext(trustedCertSha256) ?: return
+        val ssl = buildSslContext(trustedCertSha256)
         conn.sslSocketFactory = ssl.socketFactory
-        // Self-signed LAN IPs pinned by explicit user SHA-256 fingerprint.
-        conn.setHostnameVerifier { _, _ -> true }
+        if (!trustedCertSha256.isNullOrBlank()) {
+            // Self-signed LAN IPs pinned by explicit user SHA-256 fingerprint.
+            conn.setHostnameVerifier { _, _ -> true }
+        }
     }
 
     private fun effectivePort(uri: URI): Int = when {

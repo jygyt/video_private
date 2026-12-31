@@ -33,14 +33,50 @@ class EngineRouter {
 
 typedef Track = ({String id, String label, bool subtitle, bool selected});
 
+class MediaInfo {
+  const MediaInfo({
+    this.decoder = '',
+    this.width = 0,
+    this.height = 0,
+    this.fps = 0,
+    this.videoCodec = '',
+    this.audioCodec = '',
+    this.hdr = '',
+  });
+
+  final String decoder;
+  final int width;
+  final int height;
+  final double fps;
+  final String videoCodec;
+  final String audioCodec;
+  final String hdr;
+
+  bool get hasAny =>
+      decoder.isNotEmpty ||
+      width > 0 ||
+      videoCodec.isNotEmpty ||
+      hdr.isNotEmpty;
+
+  String get resolutionLabel => width > 0 && height > 0
+      ? (fps > 0 ? '$width×$height · ${fps.toStringAsFixed(1)} fps' : '$width×$height')
+      : '探测中';
+
+  String get codecsLabel => [
+    if (videoCodec.isNotEmpty) videoCodec,
+    if (audioCodec.isNotEmpty) audioCodec,
+  ].join(' / ');
+}
+
 abstract class VideoEngine extends ChangeNotifier {
   VideoEngine(this.file, this.position, this.playing, this.speed);
   final LocalVideo file;
   Duration position, duration = Duration.zero;
-  bool playing, loading = true, seekable = false, closed = false;
+  bool playing, loading = true, seekable = false, completed = false, closed = false;
   double speed;
   String? failure;
   List<Track> tracks = [];
+  MediaInfo mediaInfo = const MediaInfo();
   Engine get type;
   Widget surface();
   Future<void> command(String action, [Object? value]);
@@ -102,6 +138,18 @@ class Media3Engine extends VideoEngine {
           playing = data['playing'];
           loading = data['loading'];
           seekable = data['seekable'];
+          completed = data['completed'] == true;
+        case 'info':
+          final data = call.arguments as Map;
+          mediaInfo = MediaInfo(
+            decoder: (data['decoder'] as String?) ?? '',
+            width: (data['width'] as num?)?.toInt() ?? 0,
+            height: (data['height'] as num?)?.toInt() ?? 0,
+            fps: (data['fps'] as num?)?.toDouble() ?? 0.0,
+            videoCodec: (data['videoCodec'] as String?) ?? '',
+            audioCodec: (data['audioCodec'] as String?) ?? '',
+            hdr: (data['hdr'] as String?) ?? '',
+          );
         case 'tracks':
           tracks = [
             for (final row in call.arguments as List)
@@ -197,12 +245,14 @@ class MpvEngine extends VideoEngine {
   late final VideoController _controller;
   final _subscriptions = <StreamSubscription<dynamic>>[];
   BoxFit _fit = BoxFit.contain;
+  double _subtitleScale = 1.0;
   @override
   Engine get type => Engine.mpv;
 
   void _sync() {
     if (closed || failure != null) return;
     final s = _player.state;
+    completed = s.completed;
     playing = s.playing && !s.completed;
     loading = s.buffering;
     if (s.duration > Duration.zero) {
@@ -210,6 +260,17 @@ class MpvEngine extends VideoEngine {
       duration = s.duration;
       seekable = true;
     }
+    final vTrack = s.track.video;
+    final aTrack = s.track.audio;
+    mediaInfo = MediaInfo(
+      decoder: 'libmpv',
+      width: s.width ?? vTrack.w ?? 0,
+      height: s.height ?? vTrack.h ?? 0,
+      fps: vTrack.fps ?? 0,
+      videoCodec: (vTrack.codec ?? '').toUpperCase(),
+      audioCodec: (aTrack.codec ?? '').toUpperCase(),
+      hdr: 'MPV（HDR 输出未确认）',
+    );
     tracks = [
       for (final t in s.tracks.audio)
         if (!{'auto', 'no'}.contains(t.id))
@@ -232,8 +293,22 @@ class MpvEngine extends VideoEngine {
   }
 
   @override
-  Widget surface() =>
-      Video(controller: _controller, controls: NoVideoControls, fit: _fit);
+  Widget surface() => Video(
+    controller: _controller,
+    controls: NoVideoControls,
+    fit: _fit,
+    subtitleViewConfiguration: SubtitleViewConfiguration(
+      style: TextStyle(
+        height: 1.4,
+        fontSize: 28.0 * _subtitleScale,
+        letterSpacing: 0.0,
+        wordSpacing: 0.0,
+        color: Colors.white,
+        fontWeight: FontWeight.normal,
+        backgroundColor: const Color(0xaa000000),
+      ),
+    ),
+  );
 
   @override
   Future<void> command(String action, [Object? value]) async {
@@ -275,6 +350,18 @@ class MpvEngine extends VideoEngine {
           _ => BoxFit.contain,
         };
         publish();
+      case 'subtitleScale':
+        _subtitleScale = ((value as num?)?.toDouble() ?? 1.0).clamp(0.6, 2.2);
+        publish();
+      case 'subtitleDelay':
+        final delayMs = (value as num?)?.toInt() ?? 0;
+        final native = _player.platform;
+        if (native is mpv.NativePlayer) {
+          await native.setProperty(
+            'sub-delay',
+            (delayMs / 1000.0).toStringAsFixed(2),
+          );
+        }
       case 'seek':
         await _player.seek(Duration(milliseconds: value as int));
       case 'track':

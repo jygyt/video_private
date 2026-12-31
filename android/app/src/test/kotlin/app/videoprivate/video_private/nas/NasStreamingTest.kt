@@ -362,4 +362,15 @@ class NasStreamingTest {
             server.close()
         }
     }
+
+    @Test
+    fun untrustedCertificateExceptionUnwrapsFromTlsHandshakeCauseChain() {
+        val inner = UntrustedCertificateException("aabbccdd", "Self-signed LAN cert")
+        val wrapped = javax.net.ssl.SSLHandshakeException("Handshake failed").apply {
+            initCause(inner)
+        }
+        val found = UntrustedCertificateException.findInCauseChain(wrapped)
+        assertEquals("aabbccdd", found?.certSha256Hex)
+        assertEquals(null, UntrustedCertificateException.findInCauseChain(IOException("other")))
+    }
 }

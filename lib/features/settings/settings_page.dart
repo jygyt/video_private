@@ -140,6 +140,28 @@ class SettingsPage extends ConsumerWidget {
                     ],
                   ),
                   const SizedBox(height: 24),
+                  if (auth.biometricAvailable)
+                    SwitchListTile(
+                      key: const Key('settings_biometric_switch'),
+                      contentPadding: EdgeInsets.zero,
+                      secondary: const Icon(Icons.fingerprint_rounded),
+                      title: const Text('生物识别快捷解锁（指纹 / 面容）'),
+                      subtitle: const Text(
+                        '硬件密钥保护、不存明文密码；系统新增指纹或改密自动失效。开启后快捷解锁将直接进入当前空间。',
+                      ),
+                      value: auth.biometricEnabled,
+                      onChanged: (next) async {
+                        final err = await ref
+                            .read(authProvider.notifier)
+                            .setBiometricEnabled(next);
+                        if (!context.mounted) return;
+                        if (err != null) {
+                          ScaffoldMessenger.of(context)
+                            ..clearSnackBars()
+                            ..showSnackBar(SnackBar(content: Text(err)));
+                        }
+                      },
+                    ),
                   ListTile(
                     contentPadding: EdgeInsets.zero,
                     leading: const Icon(Icons.password_rounded),

@@ -54,6 +54,18 @@ class VaultUnlockResponse {
   final VaultSnapshot snapshot;
 }
 
+class BiometricStatus {
+  const BiometricStatus({this.available = false, this.enabled = false});
+
+  final bool available;
+  final bool enabled;
+
+  factory BiometricStatus.fromMap(Map<Object?, Object?> map) => BiometricStatus(
+    available: map['available'] == true,
+    enabled: map['enabled'] == true,
+  );
+}
+
 class VaultItem {
   const VaultItem({
     required this.id,
@@ -71,6 +83,7 @@ class VaultItem {
     this.canDeleteOriginal = false,
     this.sourceDeleteState = 'KEPT',
     this.sourceIndexState = 'NOT_APPLICABLE',
+    this.folder = '',
   });
 
   final String id;
@@ -88,6 +101,7 @@ class VaultItem {
   final bool canDeleteOriginal;
   final String sourceDeleteState;
   final String sourceIndexState;
+  final String folder;
 
   String get sourceStatusLabel => switch (sourceDeleteState) {
     'DELETED' => sourceIndexState == 'SYNCED' ? '原片已删除（索引已同步）' : '原片已删除',
@@ -97,6 +111,7 @@ class VaultItem {
   };
 
   String get details => [
+    if (folder.isNotEmpty) '[$folder]',
     if (ext.isNotEmpty && ext.length <= 6) ext.toUpperCase(),
     if (size > 0)
       size >= 1 << 30
@@ -107,13 +122,15 @@ class VaultItem {
   ].join('   ·   ');
 
   VaultItem copyWith({
+    String? name,
     String? status,
     bool? canDeleteOriginal,
     String? sourceDeleteState,
     String? sourceIndexState,
+    String? folder,
   }) => VaultItem(
     id: id,
-    name: name,
+    name: name ?? this.name,
     ext: ext,
     mime: mime,
     size: size,
@@ -127,6 +144,7 @@ class VaultItem {
     canDeleteOriginal: canDeleteOriginal ?? this.canDeleteOriginal,
     sourceDeleteState: sourceDeleteState ?? this.sourceDeleteState,
     sourceIndexState: sourceIndexState ?? this.sourceIndexState,
+    folder: folder ?? this.folder,
   );
 
   factory VaultItem.fromMap(Map<Object?, Object?> map) => VaultItem(
@@ -145,6 +163,7 @@ class VaultItem {
     canDeleteOriginal: (map['canDeleteOriginal'] as bool?) ?? false,
     sourceDeleteState: (map['sourceDeleteState'] as String?) ?? 'KEPT',
     sourceIndexState: (map['sourceIndexState'] as String?) ?? 'NOT_APPLICABLE',
+    folder: (map['folder'] as String?) ?? '',
   );
 }
 
@@ -352,8 +371,40 @@ abstract class VaultService {
   });
   Future<VaultSnapshot> lock();
   Future<bool> verifySession(String sessionId);
+  Future<BiometricStatus> biometricStatus();
+  Future<bool> enableBiometric(String sessionId);
+  Future<bool> disableBiometric(String sessionId);
+  Future<VaultSnapshot> unlockWithBiometric();
 
   Future<List<VaultItem>> listItems(String sessionId);
+  Future<VaultItem> renameVaultItem({
+    required String sessionId,
+    required String itemId,
+    required String newName,
+  });
+  Future<int> deleteVaultItems({
+    required String sessionId,
+    required List<String> itemIds,
+  });
+  Future<List<String>> listVaultFolders(String sessionId);
+  Future<List<String>> createVaultFolder({
+    required String sessionId,
+    required String name,
+  });
+  Future<List<String>> renameVaultFolder({
+    required String sessionId,
+    required String oldName,
+    required String newName,
+  });
+  Future<List<String>> deleteVaultFolder({
+    required String sessionId,
+    required String name,
+  });
+  Future<int> moveVaultItemsToFolder({
+    required String sessionId,
+    required List<String> itemIds,
+    required String folderName,
+  });
   Future<PickerRecovery?> pickerRecovery(String sessionId);
   Future<bool> resolvePickerRecovery({
     required String sessionId,
@@ -540,6 +591,34 @@ class MethodChannelVaultService implements VaultService {
   }
 
   @override
+  Future<BiometricStatus> biometricStatus() async {
+    final map = await _callNullable<Map<Object?, Object?>>('biometricStatus');
+    return map == null ? const BiometricStatus() : BiometricStatus.fromMap(map);
+  }
+
+  @override
+  Future<bool> enableBiometric(String sessionId) async {
+    return (await _callNullable<bool>('enableBiometric', {
+          'sessionId': sessionId,
+        })) ==
+        true;
+  }
+
+  @override
+  Future<bool> disableBiometric(String sessionId) async {
+    return (await _callNullable<bool>('disableBiometric', {
+          'sessionId': sessionId,
+        })) ==
+        true;
+  }
+
+  @override
+  Future<VaultSnapshot> unlockWithBiometric() async {
+    final map = await _call<Map<Object?, Object?>>('unlockWithBiometric');
+    return VaultSnapshot.fromMap(map);
+  }
+
+  @override
   Future<List<VaultItem>> listItems(String sessionId) async {
     final rows = await _call<List<Object?>>('listItems', {
       'sessionId': sessionId,
@@ -548,6 +627,92 @@ class MethodChannelVaultService implements VaultService {
       for (final row in rows)
         if (row is Map<Object?, Object?>) VaultItem.fromMap(row),
     ];
+  }
+
+  @override
+  Future<VaultItem> renameVaultItem({
+    required String sessionId,
+    required String itemId,
+    required String newName,
+  }) async {
+    final map = await _call<Map<Object?, Object?>>('renameVaultItem', {
+      'sessionId': sessionId,
+      'itemId': itemId,
+      'newName': newName,
+    });
+    return VaultItem.fromMap(map);
+  }
+
+  @override
+  Future<int> deleteVaultItems({
+    required String sessionId,
+    required List<String> itemIds,
+  }) async {
+    return (await _callNullable<int>('deleteVaultItems', {
+          'sessionId': sessionId,
+          'itemIds': itemIds,
+        })) ??
+        0;
+  }
+
+  @override
+  Future<List<String>> listVaultFolders(String sessionId) async {
+    final rows = await _callNullable<List<Object?>>('listVaultFolders', {
+      'sessionId': sessionId,
+    });
+    return [for (final r in rows ?? const []) if (r is String) r];
+  }
+
+  @override
+  Future<List<String>> createVaultFolder({
+    required String sessionId,
+    required String name,
+  }) async {
+    final rows = await _call<List<Object?>>('createVaultFolder', {
+      'sessionId': sessionId,
+      'name': name,
+    });
+    return [for (final r in rows) if (r is String) r];
+  }
+
+  @override
+  Future<List<String>> renameVaultFolder({
+    required String sessionId,
+    required String oldName,
+    required String newName,
+  }) async {
+    final rows = await _call<List<Object?>>('renameVaultFolder', {
+      'sessionId': sessionId,
+      'oldName': oldName,
+      'newName': newName,
+    });
+    return [for (final r in rows) if (r is String) r];
+  }
+
+  @override
+  Future<List<String>> deleteVaultFolder({
+    required String sessionId,
+    required String name,
+  }) async {
+    final rows = await _call<List<Object?>>('deleteVaultFolder', {
+      'sessionId': sessionId,
+      'name': name,
+    });
+    return [for (final r in rows) if (r is String) r];
+  }
+
+  @override
+  Future<int> moveVaultItemsToFolder({
+    required String sessionId,
+    required List<String> itemIds,
+    required String folderName,
+  }) async {
+    return (await _callNullable<int>('moveVaultItemsToFolder', {
+          'sessionId': sessionId,
+          'itemIds': itemIds,
+          'folderName': folderName,
+        })) ??
+        0;
   }
 
   @override

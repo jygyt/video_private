@@ -3,6 +3,7 @@ import 'package:go_router/go_router.dart';
 import 'package:material_ui/material_ui.dart';
 
 import '../auth/auth_controller.dart';
+import '../library/library.dart';
 import 'nas_controller.dart';
 import 'nas_service.dart';
 
@@ -70,13 +71,24 @@ class _NasBrowserPageState extends ConsumerState<NasBrowserPage> {
     }
   }
 
+  String _formatSha256(String raw) {
+    final clean = raw.replaceAll(':', '').trim().toUpperCase();
+    final parts = <String>[];
+    for (var i = 0; i < clean.length; i += 2) {
+      final end = i + 2 <= clean.length ? i + 2 : clean.length;
+      parts.add(clean.substring(i, end));
+    }
+    return parts.join(':');
+  }
+
   Future<void> _promptTrustCert(String sha256) async {
+    final formatted = _formatSha256(sha256);
     final ok = await showDialog<bool>(
       context: context,
       builder: (ctx) => AlertDialog(
         title: const Text('确认自签名证书指纹'),
-        content: Text(
-          '服务器证书未通过系统受信任机构验证（或证书已变更）。\n\nSHA-256 指纹：\n$sha256\n\n请核对是否为你的局域网 NAS，确认后仅对该站点固定信任。',
+        content: SelectableText(
+          '服务器证书未通过系统受信任机构验证（或证书已变更）。\n\nSHA-256 指纹：\n$formatted\n\n请核对是否为你的局域网 NAS，确认后仅对该站点固定信任。',
         ),
         actions: [
           TextButton(
@@ -84,6 +96,7 @@ class _NasBrowserPageState extends ConsumerState<NasBrowserPage> {
             child: const Text('取消'),
           ),
           FilledButton(
+            key: const Key('trust_cert_confirm_btn'),
             onPressed: () => Navigator.pop(ctx, true),
             child: const Text('信任并重试'),
           ),
@@ -118,7 +131,33 @@ class _NasBrowserPageState extends ConsumerState<NasBrowserPage> {
           .read(nasProvider.notifier)
           .openNasStream(widget.server, entry);
       if (!mounted || video == null) return;
-      context.push('/play', extra: video);
+      final videos = _entries
+          .where((e) => !e.isDirectory)
+          .toList(growable: false);
+      final idx = videos.indexWhere((e) => e.path == entry.path);
+      if (videos.length > 1 && idx >= 0) {
+        final byPath = {for (final row in videos) row.path: row};
+        final nasNotifier = ref.read(nasProvider.notifier);
+        final server = widget.server;
+        context.push(
+          '/play',
+          extra: PlaybackRequest(
+            initial: video,
+            initialIndex: idx,
+            queue: [
+              for (final row in videos)
+                PlaybackQueueEntry(id: row.path, name: row.name),
+            ],
+            resolveEntry: (q) async {
+              final target = byPath[q.id];
+              if (target == null) return null;
+              return nasNotifier.openNasStream(server, target);
+            },
+          ),
+        );
+      } else {
+        context.push('/play', extra: video);
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context)

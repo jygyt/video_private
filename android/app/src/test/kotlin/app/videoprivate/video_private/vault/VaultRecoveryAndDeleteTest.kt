@@ -124,6 +124,12 @@ private class Phase1DMemoryDb : VaultSpaceDatabase {
         return items.remove(itemId) != null
     }
 
+    override fun listVaultFolders(): List<String> = emptyList()
+    override fun createVaultFolder(name: String) {}
+    override fun renameVaultFolder(oldName: String, newName: String) {}
+    override fun deleteVaultFolder(name: String) {}
+    override fun moveVaultItemsToFolder(itemIds: List<String>, folderName: String): Int = 0
+
     override fun listVaultItems(): List<VaultItemRecord> {
         check(!closed)
         return items.values.filter { it.status == "COMMITTED" }.toList().reversed()

@@ -21,6 +21,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import app.videoprivate.video_private.nas.NasProtocol
 import app.videoprivate.video_private.nas.NasServerConfig
+import app.videoprivate.video_private.vault.AndroidBiometricGate
 import app.videoprivate.video_private.vault.DeleteStatus
 import app.videoprivate.video_private.vault.LocalFileSourceAccessor
 import app.videoprivate.video_private.vault.LocalVideoScanner
@@ -561,6 +562,116 @@ class RealDeviceIntegrationTest {
         val cacheFiles = context.cacheDir.listFiles().orEmpty()
         recordMetric("CACHE_DIR_ENTRIES=${cacheFiles.size}")
         assertEquals("cache/ must contain zero leaked video/temp files", 0, cacheFiles.size)
+    }
+
+    @Test
+    fun test07_realVaultRenameDeleteAndBiometricAvailabilityOnDevice() {
+        assumeTrue("Synthetic media dir missing: $autotestDir", autotestDir.isDirectory)
+        val bioAvailable = AndroidBiometricGate(sandboxRoot).isAvailable(context)
+        recordMetric("BIOMETRIC_STRONG_AVAILABLE=$bioAvailable")
+
+        VaultSessionManager(sandboxRoot, delayHandler = {}).use { manager ->
+            val sid = requireNotNull(manager.setup("管理测试", "Manage#2026!".toCharArray()).sessionId)
+            val sdrFile = File(autotestDir, "sample_sdr.mp4")
+            val a = FileInputStream(sdrFile).use { input ->
+                manager.importCopyOnly(sid, input, VprivWriteMeta("old_name.mp4", "mp4", "video/mp4", 3000L, 1280, 720))
+            }
+            val renamed = manager.renameVaultItem(sid, a.id, "华为真机重命名")
+            assertEquals("华为真机重命名.mp4", renamed.displayName)
+            assertEquals("华为真机重命名.mp4", manager.getVaultItem(sid, a.id).displayName)
+
+            // Verify real SQLCipher v5 folder create -> move -> rename -> delete (keeps video!)
+            assertEquals(listOf("影集"), manager.createVaultFolder(sid, "影集"))
+            assertEquals(1, manager.moveVaultItemsToFolder(sid, listOf(a.id), "影集"))
+            assertEquals("影集", manager.getVaultItem(sid, a.id).folderName)
+            assertEquals(listOf("私藏"), manager.renameVaultFolder(sid, "影集", "私藏"))
+            assertEquals("私藏", manager.getVaultItem(sid, a.id).folderName)
+            assertTrue(manager.deleteVaultFolder(sid, "私藏").isEmpty())
+            assertEquals("", manager.getVaultItem(sid, a.id).folderName)
+
+            val deletedCount = manager.deleteVaultItems(sid, listOf(a.id))
+            assertEquals(1, deletedCount)
+            assertTrue(manager.listVaultItems(sid).isEmpty())
+            val remainingVpriv = File(sandboxRoot, "spaces").walkTopDown()
+                .filter { it.isFile && it.name.endsWith(".vpriv") }.toList()
+            assertTrue("Deleted .vpriv file must be removed from disk", remainingVpriv.isEmpty())
+            recordMetric("VAULT_RENAME_DELETE_OK=true")
+        }
+    }
+
+    @UnstableApi
+    @Test
+    fun test08_realLibmpvNativeLoadAndAc3AudioProbe() {
+        // 1. Confirm media_kit's native libmpv.so + FFmpeg loads cleanly on ARM64 device.
+        System.loadLibrary("mpv")
+        recordMetric("LIBMPV_NATIVE_LOAD=OK")
+
+        // 2. Probe Media3 audio track support on a synthetic AC-3 MKV if pushed.
+        val ac3File = File(autotestDir, "sample_ac3.mkv")
+        assumeTrue("sample_ac3.mkv missing", ac3File.isFile)
+        VaultSessionManager(sandboxRoot, delayHandler = {}).use { manager ->
+            val sid = requireNotNull(manager.setup("AC3探测", "Ac3Pass#2026!".toCharArray()).sessionId)
+            val rec = FileInputStream(ac3File).use { input ->
+                manager.importCopyOnly(sid, input, VprivWriteMeta("sample_ac3.mkv", "mkv", "video/x-matroska", 2000L, 640, 360))
+            }
+            val grant = manager.createPlaybackGrant(sid, rec.id)
+            val mainHandler = Handler(Looper.getMainLooper())
+            val latch = CountDownLatch(1)
+            val audioSupportRef = AtomicReference("UNKNOWN")
+            val exoRef = AtomicReference<ExoPlayer?>(null)
+            val stRef = AtomicReference<SurfaceTexture?>(null)
+            val surfRef = AtomicReference<Surface?>(null)
+            mainHandler.post {
+                val st = SurfaceTexture(0)
+                val surf = Surface(st)
+                stRef.set(st)
+                surfRef.set(surf)
+                val exo = ExoPlayer.Builder(context)
+                    .setMediaSourceFactory(DefaultMediaSourceFactory(VprivAwareDataSourceFactory(context, manager)))
+                    .build()
+                exoRef.set(exo)
+                exo.setVideoSurface(surf)
+                exo.volume = 0f
+                exo.addListener(object : Player.Listener {
+                    override fun onTracksChanged(tracks: androidx.media3.common.Tracks) {
+                        val audios = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+                        if (audios.isNotEmpty()) {
+                            val allUnsupported = audios.all { g ->
+                                (0 until g.length).all { i ->
+                                    g.getTrackSupport(i) == C.FORMAT_UNSUPPORTED_SUBTYPE ||
+                                        g.getTrackSupport(i) == C.FORMAT_UNSUPPORTED_TYPE
+                                }
+                            }
+                            audioSupportRef.set(if (allUnsupported) "UNSUPPORTED_TRIGGERS_MPV_FALLBACK" else "SUPPORTED_BY_MEDIA3")
+                            latch.countDown()
+                        }
+                    }
+
+                    override fun onPlayerError(error: PlaybackException) {
+                        audioSupportRef.set("ERROR:${error.errorCodeName}")
+                        latch.countDown()
+                    }
+                })
+                exo.setMediaItem(MediaItem.fromUri(Uri.parse(grant.media3Uri)))
+                exo.prepare()
+            }
+            latch.await(10, TimeUnit.SECONDS)
+            val rel = CountDownLatch(1)
+            mainHandler.post {
+                exoRef.get()?.release()
+                surfRef.get()?.release()
+                stRef.get()?.release()
+                rel.countDown()
+            }
+            rel.await(5, TimeUnit.SECONDS)
+            manager.closePlaybackGrant(grant.streamId)
+            recordMetric("MEDIA3_AC3_AUDIO_PROBE=${audioSupportRef.get()}")
+            assertTrue(
+                "AC-3 audio must be classified clearly, got ${audioSupportRef.get()}",
+                audioSupportRef.get() == "UNSUPPORTED_TRIGGERS_MPV_FALLBACK" ||
+                    audioSupportRef.get() == "SUPPORTED_BY_MEDIA3"
+            )
+        }
     }
 
     private data class PlaybackReport(

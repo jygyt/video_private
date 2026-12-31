@@ -52,6 +52,7 @@ private class Phase2SpaceMemoryDb(val dbFile: File) : VaultSpaceDatabase {
     override var pendingPickerId: String? = null
     private val history = mutableMapOf<String, Long>()
     val items = linkedMapOf<String, VaultItemRecord>()
+    val folders = linkedSetOf<String>()
     val jobs = linkedMapOf<String, ImportJobRecord>()
     val deleteRequests = linkedMapOf<String, DeleteRequestRecord>()
     var closed = false
@@ -122,6 +123,49 @@ private class Phase2SpaceMemoryDb(val dbFile: File) : VaultSpaceDatabase {
         check(!closed)
         deleteRequests.entries.removeIf { it.value.itemId == itemId }
         return items.remove(itemId) != null
+    }
+
+    override fun listVaultFolders(): List<String> {
+        check(!closed)
+        val merged = linkedSetOf<String>()
+        merged.addAll(folders)
+        items.values.filter { it.status == "COMMITTED" && it.folderName.isNotEmpty() }
+            .forEach { merged.add(it.folderName) }
+        return merged.sortedWith(String.CASE_INSENSITIVE_ORDER)
+    }
+
+    override fun createVaultFolder(name: String) {
+        check(!closed)
+        folders.add(name)
+    }
+
+    override fun renameVaultFolder(oldName: String, newName: String) {
+        check(!closed)
+        folders.remove(oldName)
+        folders.add(newName)
+        for ((k, v) in items.toMap()) {
+            if (v.folderName == oldName) items[k] = v.copy(folderName = newName)
+        }
+    }
+
+    override fun deleteVaultFolder(name: String) {
+        check(!closed)
+        folders.remove(name)
+        for ((k, v) in items.toMap()) {
+            if (v.folderName == name) items[k] = v.copy(folderName = "")
+        }
+    }
+
+    override fun moveVaultItemsToFolder(itemIds: List<String>, folderName: String): Int {
+        check(!closed)
+        if (folderName.isNotEmpty()) folders.add(folderName)
+        var moved = 0
+        for (id in itemIds) {
+            val cur = items[id]?.takeIf { it.status == "COMMITTED" } ?: continue
+            items[id] = cur.copy(folderName = folderName)
+            moved++
+        }
+        return moved
     }
 
     override fun listVaultItems(): List<VaultItemRecord> {
@@ -369,6 +413,179 @@ class DualSpaceAndDedupTest {
             // No orphan .tmp or extra .vpriv file left on disk!
             val vprivFiles = File(root, "spaces").walkTopDown().filter { it.isFile && it.name.endsWith(".vpriv") }.toList()
             assertEquals(1, vprivFiles.size)
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun renameAndBatchDeleteVaultItemsSanitizesNamesRemovesEncryptedFilesAndIsolatesSpaces() {
+        val root = tempFolder.newFolder("vault_manage")
+        val dbs = mutableMapOf<String, Phase2SpaceMemoryDb>()
+        val manager = VaultSessionManager(
+            noBackupRoot = root,
+            slotStore = SlotConfigStore(root, Phase2FastArgon2()),
+            dbOpener = { dbFile, _ ->
+                val prev = dbs[dbFile.canonicalPath]
+                val opened = if (prev == null) {
+                    Phase2SpaceMemoryDb(dbFile)
+                } else if (prev.closed) {
+                    Phase2SpaceMemoryDb(dbFile).apply { items.putAll(prev.items) }
+                } else {
+                    prev
+                }
+                dbs[dbFile.canonicalPath] = opened
+                opened
+            },
+            delayHandler = {}
+        )
+        try {
+            val realSid = manager.setup("主空间", "RealManage#1".toCharArray()).sessionId!!
+            manager.configureDecoyPassword(realSid, "RealManage#1".toCharArray(), "DecoyManage#1".toCharArray())
+
+            val a = manager.importCopyOnly(
+                realSid,
+                ByteArrayInputStream(Random(1).nextBytes(70_000)),
+                VprivWriteMeta("alpha.mp4", "mp4", "video/mp4")
+            )
+            val b = manager.importCopyOnly(
+                realSid,
+                ByteArrayInputStream(Random(2).nextBytes(70_000)),
+                VprivWriteMeta("beta.mkv", "mkv", "video/x-matroska")
+            )
+
+            // Rename strips unsafe path traversal chars and preserves extension when omitted.
+            val renamed = manager.renameVaultItem(realSid, a.id, "../旅行/片段 01")
+            assertEquals("__旅行_片段 01.mp4", renamed.displayName)
+            assertEquals("__旅行_片段 01.mp4", manager.getVaultItem(realSid, a.id).displayName)
+
+            // Switch to decoy space and try deleting real space's item -> must delete 0!
+            val decoySid = manager.unlock("DecoyManage#1".toCharArray()).snapshot.sessionId!!
+            assertEquals(0, manager.deleteVaultItems(decoySid, listOf(a.id, b.id)))
+
+            // Switch back to real space, open a playback grant, then batch delete both items.
+            val realSid2 = manager.unlock("RealManage#1".toCharArray()).snapshot.sessionId!!
+            manager.createPlaybackGrant(realSid2, a.id)
+            val removed = manager.deleteVaultItems(realSid2, listOf(a.id, b.id, "non-existent"))
+            assertEquals(2, removed)
+            assertTrue(manager.listVaultItems(realSid2).isEmpty())
+
+            val remainingVpriv = File(root, "spaces").walkTopDown()
+                .filter { it.isFile && it.name.endsWith(".vpriv") }
+                .toList()
+            assertTrue("Deleted .vpriv files must be removed from disk", remainingVpriv.isEmpty())
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun biometricBlobRoundTripActivateAndAutoInvalidateOnCredentialChange() {
+        val root = tempFolder.newFolder("bio_vault")
+        var invalidations = 0
+        val dbs = mutableMapOf<String, Phase2SpaceMemoryDb>()
+        val manager = VaultSessionManager(
+            noBackupRoot = root,
+            slotStore = SlotConfigStore(root, Phase2FastArgon2()),
+            dbOpener = { dbFile, _ ->
+                val prev = dbs[dbFile.canonicalPath]
+                val opened = if (prev == null || prev.closed) {
+                    Phase2SpaceMemoryDb(dbFile).apply { if (prev != null) items.putAll(prev.items) }
+                } else {
+                    prev
+                }
+                dbs[dbFile.canonicalPath] = opened
+                opened
+            },
+            delayHandler = {},
+            onBiometricInvalidated = {
+                invalidations++
+                BiometricBlobCodec.deleteBlob(root)
+            }
+        )
+        try {
+            val sid = manager.setup("私密空间", "BioPass#2026".toCharArray()).sessionId!!
+            val exported = manager.exportActiveBiometricPayload(sid)
+            val plain = BiometricBlobCodec.encodePlaintext(exported)
+            val wrapKey = ByteArray(32) { (it + 7).toByte() }
+            val iv = ByteArray(12) { (it + 3).toByte() }
+            val ct = VaultCrypto.aesGcmEncrypt(wrapKey, iv, plain, ByteArray(0))
+            BiometricBlobCodec.writeBlob(root, iv, ct)
+            assertTrue(BiometricBlobCodec.hasBlob(root))
+
+            manager.lock()
+            assertTrue(manager.status().locked)
+
+            // Unwrap and activate directly via biometric slot without Argon2id.
+            val (readIv, readCt) = BiometricBlobCodec.readBlob(root)
+            val decoded = BiometricBlobCodec.decodePlaintext(
+                VaultCrypto.aesGcmDecrypt(wrapKey, readIv, readCt, ByteArray(0))
+            )
+            val unlocked = manager.activateBiometricSlot(decoded)
+            assertFalse(unlocked.locked)
+            assertEquals(SpaceRole.REAL, unlocked.role)
+
+            // Changing password must automatically invalidate & wipe bio_wrap.bin!
+            manager.changePassword(
+                unlocked.sessionId!!,
+                "BioPass#2026".toCharArray(),
+                "BioPassV2#2026".toCharArray()
+            )
+            assertEquals(1, invalidations)
+            assertFalse("bio_wrap.bin must be wiped on password change", BiometricBlobCodec.hasBlob(root))
+        } finally {
+            manager.close()
+        }
+    }
+
+    @Test
+    fun vaultFoldersSupportCreateMoveRenameDeleteWithoutRemovingVideosAndStaySpaceIsolated() {
+        val root = tempFolder.newFolder("vault_folders")
+        val dbs = mutableMapOf<String, Phase2SpaceMemoryDb>()
+        val manager = VaultSessionManager(
+            noBackupRoot = root,
+            slotStore = SlotConfigStore(root, Phase2FastArgon2()),
+            dbOpener = { dbFile, _ ->
+                val prev = dbs[dbFile.canonicalPath]
+                val opened = if (prev == null || prev.closed) {
+                    Phase2SpaceMemoryDb(dbFile).apply {
+                        if (prev != null) {
+                            items.putAll(prev.items)
+                            folders.addAll(prev.folders)
+                        }
+                    }
+                } else {
+                    prev
+                }
+                dbs[dbFile.canonicalPath] = opened
+                opened
+            },
+            delayHandler = {}
+        )
+        try {
+            val realSid = manager.setup("主空间", "Folder#2026".toCharArray()).sessionId!!
+            manager.configureDecoyPassword(realSid, "Folder#2026".toCharArray(), "DecoyFolder#2026".toCharArray())
+
+            val v1 = manager.importCopyOnly(realSid, ByteArrayInputStream(Random(11).nextBytes(70_000)), VprivWriteMeta("a.mp4", "mp4", "video/mp4"))
+            val v2 = manager.importCopyOnly(realSid, ByteArrayInputStream(Random(12).nextBytes(70_000)), VprivWriteMeta("b.mp4", "mp4", "video/mp4"))
+
+            assertEquals(listOf("收藏"), manager.createVaultFolder(realSid, "收藏"))
+            assertEquals(2, manager.moveVaultItemsToFolder(realSid, listOf(v1.id, v2.id), "收藏"))
+            assertEquals("收藏", manager.getVaultItem(realSid, v1.id).folderName)
+
+            assertEquals(listOf("精选"), manager.renameVaultFolder(realSid, "收藏", "精选"))
+            assertEquals("精选", manager.getVaultItem(realSid, v1.id).folderName)
+            assertEquals("精选", manager.getVaultItem(realSid, v2.id).folderName)
+
+            // Decoy space must see zero folders from real space!
+            val decoySid = manager.unlock("DecoyFolder#2026".toCharArray()).snapshot.sessionId!!
+            assertTrue(manager.listVaultFolders(decoySid).isEmpty())
+
+            // Deleting folder in real space preserves both videos and moves them back to ungrouped ("")!
+            val realSid2 = manager.unlock("Folder#2026".toCharArray()).snapshot.sessionId!!
+            assertTrue(manager.deleteVaultFolder(realSid2, "精选").isEmpty())
+            assertEquals(2, manager.listVaultItems(realSid2).size)
+            assertEquals("", manager.getVaultItem(realSid2, v1.id).folderName)
         } finally {
             manager.close()
         }

@@ -116,7 +116,8 @@ class VaultSessionManager(
     },
     private val delayHandler: (Long) -> Unit = { ms ->
         if (ms > 0) Thread.sleep(ms)
-    }
+    },
+    private val onBiometricInvalidated: (() -> Unit)? = null
 ) : Closeable {
     private class ActiveNasStream(
         val source: RemoteRandomAccessSource,
@@ -251,6 +252,7 @@ class VaultSessionManager(
             synchronized(lock) {
                 val session = requireSessionLocked(sessionId)
                 slotStore.changePassword(session.slotIndex, currentPassword, newPassword)
+                onBiometricInvalidated?.invoke()
                 status()
             }
         } finally {
@@ -277,6 +279,7 @@ class VaultSessionManager(
                     throw SecurityException("Decoy management restricted to primary space")
                 }
                 slotStore.configureDecoyPassword(realPassword, decoyPassword)
+                onBiometricInvalidated?.invoke()
                 status()
             }
         } finally {
@@ -296,6 +299,7 @@ class VaultSessionManager(
                     throw SecurityException("Decoy management restricted to primary space")
                 }
                 slotStore.disableDecoySpace(realPassword)
+                onBiometricInvalidated?.invoke()
                 status()
             }
         } finally {
@@ -310,6 +314,40 @@ class VaultSessionManager(
 
     fun isSessionValid(sessionId: String): Boolean = synchronized(lock) {
         active?.sessionId == sessionId
+    }
+
+    fun exportActiveBiometricPayload(sessionId: String): BiometricWrappedPayload = synchronized(lock) {
+        val session = requireSessionLocked(sessionId)
+        BiometricWrappedPayload(
+            slotIndex = session.slotIndex,
+            role = session.role,
+            spaceId = session.spaceId,
+            vmk = session.vmk.copyOf()
+        )
+    }
+
+    fun activateBiometricSlot(payload: BiometricWrappedPayload): VaultSnapshot = synchronized(lock) {
+        val inspection = slotStore.inspect()
+        if (inspection.status != StoreStatus.READY) {
+            payload.wipe()
+            onBiometricInvalidated?.invoke()
+            throw IllegalStateException("Vault config unavailable")
+        }
+        lockLocked()
+        val unlocked = UnlockedSlot(
+            slotIndex = payload.slotIndex,
+            role = payload.role,
+            spaceId = payload.spaceId,
+            vmk = payload.vmk
+        )
+        try {
+            activateUnlockedSlot(unlocked)
+        } catch (e: Exception) {
+            unlocked.wipe()
+            throw e
+        }
+        consecutiveFailures = 0
+        status()
     }
 
     fun beginPickerImport(sessionId: String): String = synchronized(lock) {
@@ -1008,6 +1046,42 @@ class VaultSessionManager(
         deleted
     }
 
+    fun listVaultFolders(sessionId: String): List<String> = synchronized(lock) {
+        val session = requireSessionLocked(sessionId)
+        session.database.listVaultFolders()
+    }
+
+    fun createVaultFolder(sessionId: String, name: String): List<String> = synchronized(lock) {
+        val session = requireSessionLocked(sessionId)
+        val clean = sanitizeVaultFolderName(name, allowEmpty = false)
+        session.database.createVaultFolder(clean)
+        session.database.listVaultFolders()
+    }
+
+    fun renameVaultFolder(sessionId: String, oldName: String, newName: String): List<String> =
+        synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            val cleanOld = sanitizeVaultFolderName(oldName, allowEmpty = false)
+            val cleanNew = sanitizeVaultFolderName(newName, allowEmpty = false)
+            session.database.renameVaultFolder(cleanOld, cleanNew)
+            session.database.listVaultFolders()
+        }
+
+    fun deleteVaultFolder(sessionId: String, name: String): List<String> = synchronized(lock) {
+        val session = requireSessionLocked(sessionId)
+        val clean = sanitizeVaultFolderName(name, allowEmpty = false)
+        session.database.deleteVaultFolder(clean)
+        session.database.listVaultFolders()
+    }
+
+    fun moveVaultItemsToFolder(sessionId: String, itemIds: List<String>, folderName: String): Int =
+        synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            val clean = sanitizeVaultFolderName(folderName, allowEmpty = true)
+            val unique = itemIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+            session.database.moveVaultItemsToFolder(unique, clean)
+        }
+
     fun readThumbnail(sessionId: String, itemId: String): ByteArray? {
         val file: File
         val vmkCopy: ByteArray
@@ -1404,6 +1478,20 @@ class VaultSessionManager(
     companion object {
         private val DB_HKDF_INFO = "db".toByteArray(StandardCharsets.UTF_8)
         private val FAILURE_BACKOFF_MS = longArrayOf(300L, 800L, 1500L, 3000L, 5000L)
+
+        fun sanitizeVaultFolderName(raw: String, allowEmpty: Boolean = false): String {
+            val cleaned = raw
+                .replace('/', '_')
+                .replace('\\', '_')
+                .replace("..", "_")
+                .filter { it.code >= 0x20 && it != '\u007F' }
+                .trim()
+            if (cleaned.isEmpty()) {
+                if (allowEmpty) return ""
+                throw IllegalArgumentException("Folder name must not be empty")
+            }
+            return if (cleaned.length > 40) cleaned.substring(0, 40).trim() else cleaned
+        }
 
         fun sanitizeVaultDisplayName(raw: String, fallbackExt: String): String {
             val cleaned = raw

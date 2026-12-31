@@ -14,6 +14,15 @@ import 'library.dart';
 
 enum _HomeTab { local, vault, nas }
 
+enum _VaultSort {
+  newest('最新导入'),
+  name('按名称'),
+  size('按容量');
+
+  const _VaultSort(this.label);
+  final String label;
+}
+
 class LibraryPage extends ConsumerStatefulWidget {
   const LibraryPage({super.key});
   @override
@@ -23,6 +32,250 @@ class LibraryPage extends ConsumerStatefulWidget {
 class _LibraryPageState extends ConsumerState<LibraryPage> {
   bool _picking = false;
   _HomeTab _tab = _HomeTab.local;
+  final _vaultSearchCtrl = TextEditingController();
+  String _vaultSearch = '';
+  _VaultSort _vaultSort = _VaultSort.newest;
+  String? _selectedFolder;
+  bool _vaultSelecting = false;
+  final Set<String> _selectedVaultIds = <String>{};
+
+  @override
+  void dispose() {
+    _vaultSearchCtrl.dispose();
+    super.dispose();
+  }
+
+  List<VaultItem> _visibleVaultItems(List<VaultItem> items) {
+    final query = _vaultSearch.trim().toLowerCase();
+    final filtered = items
+        .where((e) {
+          if (_selectedFolder != null && e.folder != _selectedFolder) {
+            return false;
+          }
+          if (query.isNotEmpty && !e.name.toLowerCase().contains(query)) {
+            return false;
+          }
+          return true;
+        })
+        .toList(growable: true);
+    switch (_vaultSort) {
+      case _VaultSort.newest:
+        filtered.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+      case _VaultSort.name:
+        filtered.sort(
+          (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+        );
+      case _VaultSort.size:
+        filtered.sort((a, b) => b.size.compareTo(a.size));
+    }
+    return filtered;
+  }
+
+  Future<void> _createVaultFolder() async {
+    final name = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => const _FolderNameDialog(title: '新建私密分组'),
+    );
+    if (name == null || !mounted) return;
+    try {
+      await ref.read(vaultProvider.notifier).createFolder(name);
+      if (!mounted) return;
+      setState(() => _selectedFolder = name.trim());
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text('已创建分组「$name」。')));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('创建分组失败，请检查名称是否有效。')));
+      }
+    }
+  }
+
+  Future<void> _renameVaultFolder(String oldName) async {
+    final next = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) =>
+          _FolderNameDialog(title: '重命名分组', initialName: oldName),
+    );
+    if (next == null || next == oldName || !mounted) return;
+    try {
+      await ref.read(vaultProvider.notifier).renameFolder(oldName, next);
+      if (!mounted) return;
+      setState(() {
+        if (_selectedFolder == oldName) _selectedFolder = next.trim();
+      });
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text('分组已重命名为「$next」。')));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('重命名分组失败。')));
+      }
+    }
+  }
+
+  Future<void> _deleteVaultFolder(String folderName) async {
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('删除分组'),
+        content: Text('确认删除分组「$folderName」吗？\n\n分组内的所有私密视频都会安全保留并自动归回「未分组」，不会删除任何视频文件。'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('confirm_delete_folder_submit'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: const Text('仅删除分组'),
+          ),
+        ],
+      ),
+    );
+    if (ok != true || !mounted) return;
+    try {
+      await ref.read(vaultProvider.notifier).deleteFolder(folderName);
+      if (!mounted) return;
+      setState(() {
+        if (_selectedFolder == folderName) _selectedFolder = null;
+      });
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text('已删除分组「$folderName」，组内视频已保留在未分组。')));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('删除分组失败。')));
+      }
+    }
+  }
+
+  Future<void> _moveVaultItemsToFolder(List<VaultItem> targets) async {
+    if (targets.isEmpty) return;
+    final folders = ref.read(vaultProvider).folders;
+    final chosen = await showDialog<String>(
+      context: context,
+      builder: (_) => _MoveToFolderDialog(
+        folders: folders,
+        currentFolder: targets.length == 1 ? targets.first.folder : null,
+      ),
+    );
+    if (chosen == null || !mounted) return;
+    try {
+      final ids = targets.map((e) => e.id).toList(growable: false);
+      final moved = await ref
+          .read(vaultProvider.notifier)
+          .moveItemsToFolder(ids, chosen);
+      if (!mounted) return;
+      setState(() {
+        _selectedVaultIds.removeAll(ids);
+        if (_selectedVaultIds.isEmpty) _vaultSelecting = false;
+      });
+      final label = chosen.isEmpty ? '未分组' : '「$chosen」';
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text('已将 $moved 项移至 $label。')));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('移动分组失败，请重试。')));
+      }
+    }
+  }
+
+  String _formatStorageBytes(int bytes) {
+    if (bytes >= 1 << 30) {
+      return '${(bytes / (1 << 30)).toStringAsFixed(2)} GB';
+    }
+    if (bytes >= 1 << 20) {
+      return '${(bytes / (1 << 20)).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1 << 10) {
+      return '${(bytes / (1 << 10)).toStringAsFixed(0)} KB';
+    }
+    return '$bytes B';
+  }
+
+  Future<void> _renameVaultItem(VaultItem item) async {
+    final nextName = await showDialog<String>(
+      context: context,
+      barrierDismissible: false,
+      builder: (_) => _RenameVaultItemDialog(initialName: item.name),
+    );
+    if (nextName == null || !mounted) return;
+    try {
+      final updated = await ref
+          .read(vaultProvider.notifier)
+          .renameItem(item, nextName);
+      if (!mounted || updated == null) return;
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text('已重命名为「${updated.name}」。')));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('重命名失败，请检查名称是否有效。')));
+      }
+    }
+  }
+
+  Future<void> _deleteVaultItems(List<VaultItem> targets) async {
+    if (targets.isEmpty) return;
+    final single = targets.length == 1;
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: Text(single ? '从私密库删除视频' : '批量删除私密视频'),
+        content: Text(
+          single
+              ? '确认永久删除私密库中的「${targets.first.name}」吗？\n\n此操作将彻底移除库内加密 .vpriv 文件与索引，无法恢复（不会影响手机外部原片）。'
+              : '确认从当前私密库永久删除已选的 ${targets.length} 个加密视频吗？\n\n此操作不可恢复（不会影响手机外部原片）。',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(ctx, false),
+            child: const Text('取消'),
+          ),
+          FilledButton(
+            key: const Key('confirm_delete_vault_items_submit'),
+            onPressed: () => Navigator.pop(ctx, true),
+            child: Text(single ? '确认删除' : '删除所选 (${targets.length})'),
+          ),
+        ],
+      ),
+    );
+    if (confirmed != true || !mounted) return;
+    try {
+      final ids = targets.map((e) => e.id).toList(growable: false);
+      final removed = await ref
+          .read(vaultProvider.notifier)
+          .deleteVaultItems(ids);
+      if (!mounted) return;
+      setState(() {
+        _selectedVaultIds.removeAll(ids);
+        if (_selectedVaultIds.isEmpty) _vaultSelecting = false;
+      });
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text('已从私密库永久删除 $removed 项。')));
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context)
+          ..clearSnackBars()
+          ..showSnackBar(const SnackBar(content: Text('删除私密库条目失败，请重试。')));
+      }
+    }
+  }
 
   Future<void> _pick({bool all = false}) async {
     if (_picking) return;
@@ -141,13 +394,35 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     );
   }
 
-  Future<void> _playVaultItem(VaultItem item) async {
+  Future<void> _playVaultItem(VaultItem item, List<VaultItem> visibleItems) async {
     try {
       final video = await ref
           .read(vaultProvider.notifier)
           .openPrivatePlayback(item);
       if (!mounted || video == null) return;
-      context.push('/play', extra: video);
+      final index = visibleItems.indexWhere((e) => e.id == item.id);
+      if (visibleItems.length > 1 && index >= 0) {
+        final byId = {for (final row in visibleItems) row.id: row};
+        final vaultNotifier = ref.read(vaultProvider.notifier);
+        context.push(
+          '/play',
+          extra: PlaybackRequest(
+            initial: video,
+            initialIndex: index,
+            queue: [
+              for (final row in visibleItems)
+                PlaybackQueueEntry(id: row.id, name: row.name),
+            ],
+            resolveEntry: (entry) async {
+              final target = byId[entry.id];
+              if (target == null) return null;
+              return vaultNotifier.openPrivatePlayback(target);
+            },
+          ),
+        );
+      } else {
+        context.push('/play', extra: video);
+      }
     } catch (_) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
@@ -383,7 +658,13 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                           ],
                           selected: {_tab},
                           onSelectionChanged: (selected) {
-                            setState(() => _tab = selected.first);
+                            setState(() {
+                              _tab = selected.first;
+                              if (_tab != _HomeTab.vault) {
+                                _vaultSelecting = false;
+                                _selectedVaultIds.clear();
+                              }
+                            });
                             if (_tab == _HomeTab.vault) {
                               ref.read(vaultProvider.notifier).refresh();
                             } else if (_tab == _HomeTab.nas) {
@@ -531,7 +812,27 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                 if (position > Duration.zero) '继续播放 ${clock(position)}',
               ].join('   ·   '),
             ),
-            onTap: () => context.push('/play', extra: file),
+            onTap: () {
+              if (files.length > 1) {
+                context.push(
+                  '/play',
+                  extra: PlaybackRequest(
+                    initial: file,
+                    initialIndex: index,
+                    queue: [
+                      for (final row in files)
+                        PlaybackQueueEntry(
+                          id: row.uri,
+                          name: row.name,
+                          video: row,
+                        ),
+                    ],
+                  ),
+                );
+              } else {
+                context.push('/play', extra: file);
+              }
+            },
           );
         },
       ),
@@ -624,62 +925,413 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
           ),
         )
       else ...[
-        SliverList.builder(
-          itemCount: vault.items.length,
-          itemBuilder: (context, index) {
-            final item = vault.items[index];
-            final thumbBytes = vault.thumbnails[item.id];
-            return ListTile(
-              contentPadding: const EdgeInsets.symmetric(
-                horizontal: 24,
-                vertical: 6,
-              ),
-              leading: ClipRRect(
-                borderRadius: BorderRadius.circular(8),
-                child: SizedBox(
-                  width: 56,
-                  height: 40,
-                  child: thumbBytes != null
-                      ? Image.memory(
-                          thumbBytes,
-                          fit: BoxFit.cover,
-                          errorBuilder: (_, _, _) => ColoredBox(
-                            color: const Color(0xff182b2b),
-                            child: Icon(Icons.lock_rounded, color: accent),
+        SliverPadding(
+          padding: const EdgeInsets.fromLTRB(24, 8, 24, 8),
+          sliver: SliverToBoxAdapter(
+            child: Builder(
+              builder: (context) {
+                final visible = _visibleVaultItems(vault.items);
+                final totalBytes = vault.items.fold<int>(
+                  0,
+                  (sum, item) => sum + item.size,
+                );
+                final validSelectedCount = vault.items
+                    .where((e) => _selectedVaultIds.contains(e.id))
+                    .length;
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            '共 ${vault.items.length} 项 · ${_formatStorageBytes(totalBytes)}',
+                            key: const Key('vault_storage_summary'),
+                            style: const TextStyle(
+                              fontSize: 13,
+                              color: Color(0xffa1a9b3),
+                            ),
                           ),
-                        )
-                      : ColoredBox(
-                          color: const Color(0xff182b2b),
-                          child: Icon(Icons.lock_rounded, color: accent),
                         ),
+                        PopupMenuButton<_VaultSort>(
+                          key: const Key('vault_sort_btn'),
+                          tooltip: '排序方式',
+                          initialValue: _vaultSort,
+                          onSelected: (v) => setState(() => _vaultSort = v),
+                          itemBuilder: (_) => [
+                            for (final mode in _VaultSort.values)
+                              PopupMenuItem<_VaultSort>(
+                                value: mode,
+                                child: Text(mode.label),
+                              ),
+                          ],
+                          child: Padding(
+                            padding: const EdgeInsets.symmetric(
+                              horizontal: 8,
+                              vertical: 4,
+                            ),
+                            child: Row(
+                              mainAxisSize: MainAxisSize.min,
+                              children: [
+                                const Icon(Icons.sort_rounded, size: 18),
+                                const SizedBox(width: 4),
+                                Text(
+                                  _vaultSort.label,
+                                  style: const TextStyle(fontSize: 13),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ),
+                        TextButton(
+                          key: const Key('vault_batch_toggle_btn'),
+                          onPressed: busy
+                              ? null
+                              : () => setState(() {
+                                  _vaultSelecting = !_vaultSelecting;
+                                  if (!_vaultSelecting) {
+                                    _selectedVaultIds.clear();
+                                  }
+                                }),
+                          child: Text(_vaultSelecting ? '完成' : '批量管理'),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 6),
+                    SingleChildScrollView(
+                      scrollDirection: Axis.horizontal,
+                      child: Row(
+                        children: [
+                          ChoiceChip(
+                            key: const Key('vault_folder_all'),
+                            label: Text('全部 (${vault.items.length})'),
+                            selected: _selectedFolder == null,
+                            onSelected: (_) =>
+                                setState(() => _selectedFolder = null),
+                          ),
+                          if (vault.folders.isNotEmpty) ...[
+                            const SizedBox(width: 8),
+                            ChoiceChip(
+                              key: const Key('vault_folder_ungrouped'),
+                              label: Text(
+                                '未分组 (${vault.items.where((e) => e.folder.isEmpty).length})',
+                              ),
+                              selected: _selectedFolder == '',
+                              onSelected: (_) =>
+                                  setState(() => _selectedFolder = ''),
+                            ),
+                          ],
+                          for (final folder in vault.folders) ...[
+                            const SizedBox(width: 8),
+                            ChoiceChip(
+                              key: Key('vault_folder_chip_$folder'),
+                              label: Text(
+                                '$folder (${vault.items.where((e) => e.folder == folder).length})',
+                              ),
+                              selected: _selectedFolder == folder,
+                              onSelected: (_) =>
+                                  setState(() => _selectedFolder = folder),
+                            ),
+                          ],
+                          const SizedBox(width: 8),
+                          ActionChip(
+                            key: const Key('vault_new_folder_btn'),
+                            avatar: const Icon(Icons.create_new_folder_outlined, size: 16),
+                            label: const Text('新建分组'),
+                            onPressed: busy ? null : _createVaultFolder,
+                          ),
+                        ],
+                      ),
+                    ),
+                    if (_selectedFolder != null &&
+                        _selectedFolder!.isNotEmpty &&
+                        vault.folders.contains(_selectedFolder)) ...[
+                      const SizedBox(height: 4),
+                      Row(
+                        children: [
+                          Icon(Icons.folder_outlined, size: 16, color: accent),
+                          const SizedBox(width: 6),
+                          Expanded(
+                            child: Text(
+                              '当前分组：$_selectedFolder',
+                              style: const TextStyle(
+                                fontSize: 12,
+                                color: Color(0xffa1a9b3),
+                              ),
+                            ),
+                          ),
+                          TextButton(
+                            key: const Key('vault_rename_folder_btn'),
+                            onPressed: busy
+                                ? null
+                                : () => _renameVaultFolder(_selectedFolder!),
+                            child: const Text('重命名分组'),
+                          ),
+                          TextButton(
+                            key: const Key('vault_delete_folder_btn'),
+                            onPressed: busy
+                                ? null
+                                : () => _deleteVaultFolder(_selectedFolder!),
+                            child: const Text(
+                              '删除分组',
+                              style: TextStyle(color: Color(0xffff8a80)),
+                            ),
+                          ),
+                        ],
+                      ),
+                    ],
+                    const SizedBox(height: 6),
+                    TextField(
+                      key: const Key('vault_search_field'),
+                      controller: _vaultSearchCtrl,
+                      onChanged: (v) => setState(() => _vaultSearch = v),
+                      decoration: InputDecoration(
+                        isDense: true,
+                        hintText: '搜索私密视频名称…',
+                        prefixIcon: const Icon(Icons.search_rounded, size: 20),
+                        suffixIcon: _vaultSearch.isNotEmpty
+                            ? IconButton(
+                                tooltip: '清空搜索',
+                                icon: const Icon(Icons.close_rounded, size: 18),
+                                onPressed: () {
+                                  _vaultSearchCtrl.clear();
+                                  setState(() => _vaultSearch = '');
+                                },
+                              )
+                            : null,
+                        border: const OutlineInputBorder(),
+                      ),
+                    ),
+                    if (_vaultSelecting) ...[
+                      const SizedBox(height: 8),
+                      Container(
+                        padding: const EdgeInsets.symmetric(
+                          horizontal: 12,
+                          vertical: 6,
+                        ),
+                        decoration: BoxDecoration(
+                          color: const Color(0xff182b2b),
+                          borderRadius: BorderRadius.circular(10),
+                        ),
+                        child: Row(
+                          children: [
+                            Text(
+                              '已选 $validSelectedCount 项',
+                              style: const TextStyle(fontSize: 13),
+                            ),
+                            const Spacer(),
+                            TextButton(
+                              onPressed: () {
+                                setState(() {
+                                  final visibleIds = visible
+                                      .map((e) => e.id)
+                                      .toSet();
+                                  if (visibleIds.every(
+                                    _selectedVaultIds.contains,
+                                  )) {
+                                    _selectedVaultIds.removeAll(visibleIds);
+                                  } else {
+                                    _selectedVaultIds.addAll(visibleIds);
+                                  }
+                                });
+                              },
+                              child: const Text('全选'),
+                            ),
+                            TextButton.icon(
+                              key: const Key('vault_batch_move_btn'),
+                              onPressed: (busy || validSelectedCount == 0)
+                                  ? null
+                                  : () => _moveVaultItemsToFolder(
+                                      vault.items
+                                          .where(
+                                            (e) => _selectedVaultIds.contains(
+                                              e.id,
+                                            ),
+                                          )
+                                          .toList(growable: false),
+                                    ),
+                              icon: const Icon(
+                                Icons.drive_file_move_outlined,
+                                size: 18,
+                              ),
+                              label: const Text('移至分组'),
+                            ),
+                            FilledButton.tonalIcon(
+                              key: const Key('vault_batch_delete_btn'),
+                              onPressed: (busy || validSelectedCount == 0)
+                                  ? null
+                                  : () => _deleteVaultItems(
+                                      vault.items
+                                          .where(
+                                            (e) => _selectedVaultIds.contains(
+                                              e.id,
+                                            ),
+                                          )
+                                          .toList(growable: false),
+                                    ),
+                              icon: const Icon(
+                                Icons.delete_forever_rounded,
+                                size: 18,
+                              ),
+                              label: const Text('删除所选'),
+                            ),
+                          ],
+                        ),
+                      ),
+                    ],
+                  ],
+                );
+              },
+            ),
+          ),
+        ),
+        ...() {
+          final visible = _visibleVaultItems(vault.items);
+          if (visible.isEmpty) {
+            return <Widget>[
+              const SliverToBoxAdapter(
+                child: Padding(
+                  padding: EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+                  child: Center(
+                    child: Text(
+                      '没有匹配当前搜索条件的私密视频。',
+                      style: TextStyle(color: Color(0xffa1a9b3)),
+                    ),
+                  ),
                 ),
               ),
-              title: Text(
-                item.name,
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              subtitle: Text(item.details),
-              trailing: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  if (item.canDeleteOriginal)
-                    IconButton(
-                      tooltip: '安全删除原片',
-                      icon: const Icon(Icons.delete_outline_rounded),
-                      onPressed: busy ? null : () => _deleteOriginal(item),
-                    ),
-                  IconButton(
-                    tooltip: '解密导出',
-                    icon: const Icon(Icons.ios_share_rounded),
-                    onPressed: busy ? null : () => _exportVaultItem(item),
+            ];
+          }
+          return <Widget>[
+            SliverList.builder(
+              itemCount: visible.length,
+              itemBuilder: (context, index) {
+                final item = visible[index];
+                final thumbBytes = vault.thumbnails[item.id];
+                final selected = _selectedVaultIds.contains(item.id);
+                return ListTile(
+                  contentPadding: const EdgeInsets.symmetric(
+                    horizontal: 24,
+                    vertical: 6,
                   ),
-                ],
-              ),
-              onTap: busy ? null : () => _playVaultItem(item),
-            );
-          },
-        ),
+                  leading: _vaultSelecting
+                      ? Checkbox(
+                          key: Key('vault_select_${item.id}'),
+                          value: selected,
+                          onChanged: (v) => setState(() {
+                            if (v == true) {
+                              _selectedVaultIds.add(item.id);
+                            } else {
+                              _selectedVaultIds.remove(item.id);
+                            }
+                          }),
+                        )
+                      : ClipRRect(
+                          borderRadius: BorderRadius.circular(8),
+                          child: SizedBox(
+                            width: 56,
+                            height: 40,
+                            child: thumbBytes != null
+                                ? Image.memory(
+                                    thumbBytes,
+                                    fit: BoxFit.cover,
+                                    errorBuilder: (_, _, _) => ColoredBox(
+                                      color: const Color(0xff182b2b),
+                                      child: Icon(
+                                        Icons.lock_rounded,
+                                        color: accent,
+                                      ),
+                                    ),
+                                  )
+                                : ColoredBox(
+                                    color: const Color(0xff182b2b),
+                                    child: Icon(
+                                      Icons.lock_rounded,
+                                      color: accent,
+                                    ),
+                                  ),
+                          ),
+                        ),
+                  title: Text(
+                    item.name,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  subtitle: Text(item.details),
+                  trailing: _vaultSelecting
+                      ? null
+                      : Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (item.canDeleteOriginal)
+                              IconButton(
+                                tooltip: '安全删除原片',
+                                icon: const Icon(Icons.delete_outline_rounded),
+                                onPressed: busy
+                                    ? null
+                                    : () => _deleteOriginal(item),
+                              ),
+                            IconButton(
+                              tooltip: '解密导出',
+                              icon: const Icon(Icons.ios_share_rounded),
+                              onPressed: busy
+                                  ? null
+                                  : () => _exportVaultItem(item),
+                            ),
+                            PopupMenuButton<String>(
+                              key: Key('vault_item_more_${item.id}'),
+                              tooltip: '更多操作',
+                              enabled: !busy,
+                              onSelected: (action) {
+                                switch (action) {
+                                  case 'move_folder':
+                                    _moveVaultItemsToFolder([item]);
+                                  case 'rename':
+                                    _renameVaultItem(item);
+                                  case 'delete_vault':
+                                    _deleteVaultItems([item]);
+                                }
+                              },
+                              itemBuilder: (_) => const [
+                                PopupMenuItem<String>(
+                                  value: 'move_folder',
+                                  child: Text('移动到分组'),
+                                ),
+                                PopupMenuItem<String>(
+                                  value: 'rename',
+                                  child: Text('重命名'),
+                                ),
+                                PopupMenuItem<String>(
+                                  value: 'delete_vault',
+                                  child: Text(
+                                    '从私密库删除',
+                                    style: TextStyle(color: Color(0xffff8a80)),
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ],
+                        ),
+                  onTap: busy
+                      ? null
+                      : () {
+                          if (_vaultSelecting) {
+                            setState(() {
+                              if (selected) {
+                                _selectedVaultIds.remove(item.id);
+                              } else {
+                                _selectedVaultIds.add(item.id);
+                              }
+                            });
+                          } else {
+                            _playVaultItem(item, visible);
+                          }
+                        },
+                );
+              },
+            ),
+          ];
+        }(),
         SliverPadding(
           padding: const EdgeInsets.fromLTRB(24, 24, 24, 16),
           sliver: SliverToBoxAdapter(child: Center(child: _vaultActions(busy))),
@@ -1138,6 +1790,250 @@ class _NasServerDialogState extends ConsumerState<_NasServerDialog> {
           key: const Key('nas_save_submit'),
           onPressed: _saving ? null : _submit,
           child: Text(_saving ? '保存中…' : '保存'),
+        ),
+      ],
+    );
+  }
+}
+
+class _RenameVaultItemDialog extends StatefulWidget {
+  const _RenameVaultItemDialog({required this.initialName});
+  final String initialName;
+
+  @override
+  State<_RenameVaultItemDialog> createState() => _RenameVaultItemDialogState();
+}
+
+class _RenameVaultItemDialogState extends State<_RenameVaultItemDialog> {
+  late final TextEditingController _ctrl;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final text = _ctrl.text.trim();
+    if (text.isEmpty) {
+      setState(() => _error = '名称不能为空。');
+      return;
+    }
+    Navigator.pop(context, text);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('重命名私密视频'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: const Key('rename_vault_item_input'),
+            controller: _ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: '新显示名称',
+              border: OutlineInputBorder(),
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _error!,
+              style: const TextStyle(color: Color(0xffff8a80), fontSize: 12),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('rename_vault_item_submit'),
+          onPressed: _submit,
+          child: const Text('保存'),
+        ),
+      ],
+    );
+  }
+}
+
+class _FolderNameDialog extends StatefulWidget {
+  const _FolderNameDialog({required this.title, this.initialName = ''});
+  final String title;
+  final String initialName;
+
+  @override
+  State<_FolderNameDialog> createState() => _FolderNameDialogState();
+}
+
+class _FolderNameDialogState extends State<_FolderNameDialog> {
+  late final TextEditingController _ctrl;
+  String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    _ctrl = TextEditingController(text: widget.initialName);
+  }
+
+  @override
+  void dispose() {
+    _ctrl.dispose();
+    super.dispose();
+  }
+
+  void _submit() {
+    final clean = _ctrl.text.trim();
+    if (clean.isEmpty) {
+      setState(() => _error = '分组名称不能为空。');
+      return;
+    }
+    Navigator.pop(context, clean);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: Text(widget.title),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            key: const Key('folder_name_input'),
+            controller: _ctrl,
+            autofocus: true,
+            decoration: const InputDecoration(
+              labelText: '分组名称（如：电影 / 收藏）',
+              border: OutlineInputBorder(),
+            ),
+            onSubmitted: (_) => _submit(),
+          ),
+          if (_error != null) ...[
+            const SizedBox(height: 8),
+            Text(
+              _error!,
+              style: const TextStyle(color: Color(0xffff8a80), fontSize: 12),
+            ),
+          ],
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
+        ),
+        FilledButton(
+          key: const Key('folder_name_submit'),
+          onPressed: _submit,
+          child: const Text('确定'),
+        ),
+      ],
+    );
+  }
+}
+
+class _MoveToFolderDialog extends StatefulWidget {
+  const _MoveToFolderDialog({
+    required this.folders,
+    this.currentFolder,
+  });
+
+  final List<String> folders;
+  final String? currentFolder;
+
+  @override
+  State<_MoveToFolderDialog> createState() => _MoveToFolderDialogState();
+}
+
+class _MoveToFolderDialogState extends State<_MoveToFolderDialog> {
+  final _newFolderCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    _newFolderCtrl.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Text('移动到分组'),
+      content: SizedBox(
+        width: 320,
+        child: SingleChildScrollView(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              ListTile(
+                key: const Key('move_target_ungrouped'),
+                contentPadding: EdgeInsets.zero,
+                leading: const Icon(Icons.folder_off_outlined),
+                title: const Text('未分组'),
+                trailing: widget.currentFolder == ''
+                    ? const Icon(Icons.check_rounded)
+                    : null,
+                onTap: () => Navigator.pop(context, ''),
+              ),
+              for (final f in widget.folders)
+                ListTile(
+                  key: Key('move_target_$f'),
+                  contentPadding: EdgeInsets.zero,
+                  leading: const Icon(Icons.folder_outlined),
+                  title: Text(f),
+                  trailing: widget.currentFolder == f
+                      ? const Icon(Icons.check_rounded)
+                      : null,
+                  onTap: () => Navigator.pop(context, f),
+                ),
+              const Divider(),
+              Row(
+                children: [
+                  Expanded(
+                    child: TextField(
+                      key: const Key('move_new_folder_input'),
+                      controller: _newFolderCtrl,
+                      decoration: const InputDecoration(
+                        isDense: true,
+                        hintText: '或输入新分组名并移入…',
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  FilledButton(
+                    key: const Key('move_new_folder_submit'),
+                    onPressed: () {
+                      final name = _newFolderCtrl.text.trim();
+                      if (name.isNotEmpty) Navigator.pop(context, name);
+                    },
+                    child: const Text('新建'),
+                  ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('取消'),
         ),
       ],
     );

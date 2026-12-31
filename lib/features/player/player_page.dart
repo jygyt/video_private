@@ -39,8 +39,17 @@ enum _ResizeMode {
 }
 
 class PlayerPage extends ConsumerStatefulWidget {
-  const PlayerPage({super.key, required this.file});
+  const PlayerPage({
+    super.key,
+    required this.file,
+    this.queue = const [],
+    this.initialIndex = 0,
+    this.resolveEntry,
+  });
   final LocalVideo file;
+  final List<PlaybackQueueEntry> queue;
+  final int initialIndex;
+  final Future<LocalVideo?> Function(PlaybackQueueEntry entry)? resolveEntry;
 
   @override
   ConsumerState<PlayerPage> createState() => _PlayerPageState();
@@ -49,11 +58,15 @@ class PlayerPage extends ConsumerStatefulWidget {
 class _PlayerPageState extends ConsumerState<PlayerPage>
     with WidgetsBindingObserver {
   static const _deviceChannel = MethodChannel('vp/device');
+  static const _subtitleScales = <double>[0.75, 1.0, 1.25, 1.5, 1.75];
 
   late final Library _library;
   late final VaultService _vaultService;
+  late LocalVideo _currentFile;
+  late int _queueIndex;
   late VideoEngine _engine;
   bool _switching = false;
+  bool _advancingQueue = false;
   bool _visible = true;
   bool _automatic = true;
   bool _active = true;
@@ -62,6 +75,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   bool _landscape = false;
   bool _backgroundAudio = false;
   bool _inPip = false;
+  bool _autoPlayNext = true;
+  bool _showInfoOverlay = false;
+  double _subtitleScale = 1.0;
+  int _subtitleDelayMs = 0;
   _ResizeMode _resizeMode = _ResizeMode.fit;
   double? _preBoostSpeed;
   Timer? _hide;
@@ -73,16 +90,24 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   double _volume = 0.5;
   bool _verticalIsLeft = false;
 
+  bool get _hasQueue => widget.queue.length > 1;
+  bool get _hasPrev => _hasQueue && _queueIndex > 0;
+  bool get _hasNext => _hasQueue && _queueIndex + 1 < widget.queue.length;
+
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
     _library = ref.read(libraryProvider.notifier);
     _vaultService = ref.read(vaultServiceProvider);
+    _currentFile = widget.file;
+    _queueIndex = widget.queue.isEmpty
+        ? 0
+        : widget.initialIndex.clamp(0, widget.queue.length - 1);
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky));
     _start(
-      EngineRouter.initial(widget.file),
-      _library.resume(widget.file),
+      EngineRouter.initial(_currentFile),
+      _library.resume(_currentFile),
       true,
       1,
     );
@@ -93,15 +118,27 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       unawaited(
         _vaultService
             .debugBreadcrumb(
-              'PLAYER_PAGE_INIT engine=${type.name} private=${widget.file.isPrivate} ext=${widget.file.extension}',
+              'PLAYER_PAGE_INIT engine=${type.name} private=${_currentFile.isPrivate} ext=${_currentFile.extension}',
             )
             .catchError((_) {}),
       );
     }
-    _engine = ref.read(engineFactory)(type, widget.file, position, play, speed);
+    _engine = ref.read(engineFactory)(
+      type,
+      _currentFile,
+      position,
+      play,
+      speed,
+    );
     _engine.addListener(_changed);
     if (_resizeMode != _ResizeMode.fit) {
       unawaited(_engine.send('resize', _resizeMode.wire));
+    }
+    if (_subtitleScale != 1.0) {
+      unawaited(_engine.send('subtitleScale', _subtitleScale));
+    }
+    if (_subtitleDelayMs != 0 && type == Engine.mpv) {
+      unawaited(_engine.send('subtitleDelay', _subtitleDelayMs));
     }
     _armHide();
   }
@@ -140,8 +177,93 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       unawaited(_switch(Engine.mpv, fallback: true));
       return;
     }
+    if (_engine.completed &&
+        _autoPlayNext &&
+        _hasNext &&
+        !_advancingQueue &&
+        _engine.failure == null) {
+      unawaited(_switchQueueIndex(_queueIndex + 1, autoTriggered: true));
+      return;
+    }
     setState(() {
       if (!_engine.playing || _engine.failure != null) _visible = true;
+    });
+  }
+
+  Future<void> _switchQueueIndex(
+    int nextIndex, {
+    bool autoTriggered = false,
+  }) async {
+    if (_switching ||
+        _advancingQueue ||
+        nextIndex < 0 ||
+        nextIndex >= widget.queue.length ||
+        nextIndex == _queueIndex) {
+      return;
+    }
+    _advancingQueue = true;
+    final targetEntry = widget.queue[nextIndex];
+    final prevFile = _currentFile;
+    final oldEngine = _engine;
+    final speed = oldEngine.speed;
+    final prevPos = oldEngine.position;
+    final prevDur = oldEngine.duration;
+    oldEngine.removeListener(_changed);
+    setState(() {
+      _switching = true;
+      _visible = true;
+      _drag = null;
+      _automatic = true;
+    });
+    _showHud(
+      autoTriggered
+          ? '即将连播：${targetEntry.name}'
+          : '切换至：${targetEntry.name}',
+    );
+    await oldEngine.close();
+    final oldStreamId = prevFile.streamId;
+    if (oldStreamId != null) {
+      unawaited(_vaultService.closePlaybackGrant(oldStreamId));
+    }
+    if (_wasUnlockedOnDispose) {
+      _library.remember(prevFile, prevPos, prevDur);
+    }
+    LocalVideo? nextVideo;
+    try {
+      nextVideo =
+          targetEntry.video ?? await widget.resolveEntry?.call(targetEntry);
+    } catch (_) {
+      nextVideo = null;
+    }
+    if (!mounted) {
+      _advancingQueue = false;
+      return;
+    }
+    if (nextVideo == null) {
+      _advancingQueue = false;
+      setState(() {
+        _switching = false;
+        _start(EngineRouter.initial(prevFile), prevPos, false, speed);
+      });
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(content: Text('无法加载「${targetEntry.name}」，请检查会话或网络。')),
+        );
+      return;
+    }
+    setState(() {
+      _currentFile = nextVideo!;
+      _queueIndex = nextIndex;
+      _subtitleDelayMs = 0;
+      _start(
+        EngineRouter.initial(_currentFile),
+        _library.resume(_currentFile),
+        _active,
+        speed,
+      );
+      _switching = false;
+      _advancingQueue = false;
     });
   }
 
@@ -173,14 +295,14 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     _active = state == AppLifecycleState.resumed;
     if (_active) _inPip = false;
     final allowBackground =
-        !widget.file.isPrivate && (_backgroundAudio || _inPip);
+        !_currentFile.isPrivate && (_backgroundAudio || _inPip);
     if (!_active && !allowBackground) {
       _engine.send('pause');
     }
   }
 
   Future<void> _enterPip() async {
-    if (widget.file.isPrivate) return;
+    if (_currentFile.isPrivate) return;
     _inPip = true;
     try {
       final ok = await _deviceChannel.invokeMethod<bool>(
@@ -208,7 +330,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     );
     unawaited(SystemChrome.setPreferredOrientations(const []));
     unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
-    final file = widget.file;
+    final file = _currentFile;
     final engine = _engine;
     engine.removeListener(_changed);
     unawaited(engine.close());
@@ -417,7 +539,66 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                     ),
                 ],
               ),
-              if (!widget.file.isPrivate) ...[
+              const SizedBox(height: 18),
+              const Text('字幕字号'),
+              Wrap(
+                spacing: 8,
+                children: [
+                  for (final scale in _subtitleScales)
+                    ChoiceChip(
+                      key: Key('sub_scale_$scale'),
+                      label: Text('$scale×'),
+                      selected: (_subtitleScale - scale).abs() < 0.01,
+                      onSelected: (_) => Navigator.pop(ctx, ('subScale', scale)),
+                    ),
+                ],
+              ),
+              const SizedBox(height: 18),
+              Text(
+                engine.type == Engine.mpv
+                    ? '字幕时间轴偏移（当前：${_subtitleDelayMs >= 0 ? '+' : ''}${(_subtitleDelayMs / 1000).toStringAsFixed(1)}s）'
+                    : '字幕时间轴偏移（MPV 内核生效）',
+              ),
+              const SizedBox(height: 6),
+              Wrap(
+                spacing: 8,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  OutlinedButton(
+                    key: const Key('sub_delay_minus'),
+                    onPressed: () =>
+                        Navigator.pop(ctx, ('subDelay', _subtitleDelayMs - 500)),
+                    child: const Text('-0.5s'),
+                  ),
+                  TextButton(
+                    onPressed: _subtitleDelayMs == 0
+                        ? null
+                        : () => Navigator.pop(ctx, const ('subDelay', 0)),
+                    child: const Text('重置'),
+                  ),
+                  OutlinedButton(
+                    key: const Key('sub_delay_plus'),
+                    onPressed: () =>
+                        Navigator.pop(ctx, ('subDelay', _subtitleDelayMs + 500)),
+                    child: const Text('+0.5s'),
+                  ),
+                ],
+              ),
+              if (_hasQueue) ...[
+                const SizedBox(height: 12),
+                SwitchListTile(
+                  key: const Key('player_auto_next_switch'),
+                  contentPadding: EdgeInsets.zero,
+                  title: const Text('播完自动连播下一集'),
+                  subtitle: Text('当前第 ${_queueIndex + 1} / ${widget.queue.length} 集'),
+                  value: _autoPlayNext,
+                  onChanged: (v) {
+                    setState(() => _autoPlayNext = v);
+                    Navigator.pop(ctx);
+                  },
+                ),
+              ],
+              if (!_currentFile.isPrivate) ...[
                 const SizedBox(height: 12),
                 SwitchListTile(
                   contentPadding: EdgeInsets.zero,
@@ -472,6 +653,28 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
     if (choice is double) await engine.send('speed', choice);
     if (choice is String) await engine.send('track', choice);
+    if (choice is (String, double) && choice.$1 == 'subScale') {
+      setState(() => _subtitleScale = choice.$2);
+      await engine.send('subtitleScale', _subtitleScale);
+      _showHud('字幕字号 $_subtitleScale×');
+    }
+    if (choice is (String, int) && choice.$1 == 'subDelay') {
+      final nextDelay = choice.$2.clamp(-10000, 10000);
+      setState(() => _subtitleDelayMs = nextDelay);
+      if (engine.type == Engine.mpv) {
+        await engine.send('subtitleDelay', nextDelay);
+        _showHud(
+          '字幕偏移 ${nextDelay >= 0 ? '+' : ''}${(nextDelay / 1000).toStringAsFixed(1)}s',
+        );
+      } else {
+        await _switch(Engine.mpv);
+        if (mounted) {
+          _showHud(
+            '已切至 MPV 并应用字幕偏移 ${nextDelay >= 0 ? '+' : ''}${(nextDelay / 1000).toStringAsFixed(1)}s',
+          );
+        }
+      }
+    }
     if (mounted) _armHide();
   }
 
@@ -513,6 +716,57 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             onVerticalDragStart: _onVerticalDragStart,
             onVerticalDragUpdate: _onVerticalDragUpdate,
           ),
+          if (_showInfoOverlay && !_switching && engine.failure == null)
+            SafeArea(
+              child: Align(
+                alignment: Alignment.topRight,
+                child: Padding(
+                  padding: const EdgeInsets.only(top: 56, right: 16),
+                  child: Container(
+                    key: const Key('player_info_overlay'),
+                    constraints: const BoxConstraints(maxWidth: 280),
+                    padding: const EdgeInsets.all(12),
+                    decoration: BoxDecoration(
+                      color: const Color(0xd812161c),
+                      borderRadius: BorderRadius.circular(12),
+                      border: Border.all(color: Colors.white24),
+                    ),
+                    child: DefaultTextStyle(
+                      style: const TextStyle(
+                        fontSize: 12,
+                        color: Colors.white,
+                        height: 1.5,
+                      ),
+                      child: Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '解码与画质信息（${engine.type.label}）',
+                            style: const TextStyle(
+                              fontWeight: FontWeight.w700,
+                              color: Color(0xffa5efd7),
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          Text(
+                            '解码器：${engine.mediaInfo.decoder.isNotEmpty ? engine.mediaInfo.decoder : '系统默认'}',
+                          ),
+                          Text('画面：${engine.mediaInfo.resolutionLabel}'),
+                          if (engine.mediaInfo.codecsLabel.isNotEmpty)
+                            Text('编码：${engine.mediaInfo.codecsLabel}'),
+                          Text(
+                            '动态范围：${engine.mediaInfo.hdr.isNotEmpty ? engine.mediaInfo.hdr : 'SDR'}',
+                          ),
+                          if (_hasQueue)
+                            Text('连播进度：第 ${_queueIndex + 1} / ${widget.queue.length} 集'),
+                        ],
+                      ),
+                    ),
+                  ),
+                ),
+              ),
+            ),
           if (_hudText != null)
             IgnorePointer(
               child: Center(
@@ -611,7 +865,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                         BackButton(onPressed: () => context.pop()),
                         Expanded(
                           child: Text(
-                            widget.file.name,
+                            _currentFile.name,
                             maxLines: 1,
                             overflow: TextOverflow.ellipsis,
                           ),
@@ -620,7 +874,19 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                           engine.type.label,
                           style: const TextStyle(color: Colors.white70),
                         ),
-                        if (!widget.file.isPrivate)
+                        IconButton(
+                          key: const Key('player_info_btn'),
+                          tooltip: '解码与 HDR 信息',
+                          onPressed: () => setState(
+                            () => _showInfoOverlay = !_showInfoOverlay,
+                          ),
+                          icon: Icon(
+                            _showInfoOverlay
+                                ? Icons.info_rounded
+                                : Icons.info_outline_rounded,
+                          ),
+                        ),
+                        if (!_currentFile.isPrivate)
                           IconButton(
                             tooltip: '画中画',
                             onPressed: _enterPip,
@@ -654,6 +920,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                       child: Row(
                         mainAxisSize: MainAxisSize.min,
                         children: [
+                          if (_hasQueue) ...[
+                            IconButton(
+                              key: const Key('player_prev_btn'),
+                              tooltip: '上一集',
+                              iconSize: 32,
+                              onPressed: _hasPrev
+                                  ? () => _switchQueueIndex(_queueIndex - 1)
+                                  : null,
+                              icon: const Icon(Icons.skip_previous_rounded),
+                            ),
+                            const SizedBox(width: 8),
+                          ],
                           IconButton(
                             tooltip: '后退 10 秒',
                             iconSize: 32,
@@ -662,7 +940,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                 : null,
                             icon: const Icon(Icons.replay_10_rounded),
                           ),
-                          const SizedBox(width: 18),
+                          const SizedBox(width: 16),
                           IconButton.filled(
                             tooltip: engine.playing ? '暂停' : '播放',
                             iconSize: 42,
@@ -673,7 +951,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                   : Icons.play_arrow_rounded,
                             ),
                           ),
-                          const SizedBox(width: 18),
+                          const SizedBox(width: 16),
                           IconButton(
                             tooltip: '前进 10 秒',
                             iconSize: 32,
@@ -682,6 +960,18 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                                 : null,
                             icon: const Icon(Icons.forward_10_rounded),
                           ),
+                          if (_hasQueue) ...[
+                            const SizedBox(width: 8),
+                            IconButton(
+                              key: const Key('player_next_btn'),
+                              tooltip: '下一集',
+                              iconSize: 32,
+                              onPressed: _hasNext
+                                  ? () => _switchQueueIndex(_queueIndex + 1)
+                                  : null,
+                              icon: const Icon(Icons.skip_next_rounded),
+                            ),
+                          ],
                         ],
                       ),
                     ),

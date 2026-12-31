@@ -208,6 +208,8 @@ void main() {
       await tester.tap(find.byTooltip('播放设置'));
       await tester.pumpAndSettle();
       expect(find.text('后台纯音频播放'), findsOneWidget);
+      await tester.ensureVisible(find.text('后台纯音频播放'));
+      await tester.pumpAndSettle();
       await tester.tap(find.text('后台纯音频播放'));
       await tester.pumpAndSettle();
 

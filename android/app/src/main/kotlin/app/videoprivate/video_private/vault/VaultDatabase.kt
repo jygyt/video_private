@@ -23,7 +23,8 @@ data class VaultItemRecord(
     val status: String = "COMMITTED",
     val sourceUri: String? = null,
     val sourceDeleteState: String = "KEPT",
-    val sourceIndexState: String = "NOT_APPLICABLE"
+    val sourceIndexState: String = "NOT_APPLICABLE",
+    val folderName: String = ""
 ) {
     fun toMap(): Map<String, Any?> = mapOf(
         "id" to id,
@@ -40,7 +41,8 @@ data class VaultItemRecord(
         "status" to status,
         "canDeleteOriginal" to (status == "COMMITTED" && !sourceUri.isNullOrBlank() && sourceDeleteState == "KEPT"),
         "sourceDeleteState" to sourceDeleteState,
-        "sourceIndexState" to sourceIndexState
+        "sourceIndexState" to sourceIndexState,
+        "folder" to folderName
     )
 }
 
@@ -83,6 +85,11 @@ interface VaultSpaceDatabase {
     fun updateVaultItemDeleteState(itemId: String, deleteState: String, indexState: String)
     fun renameVaultItem(itemId: String, newDisplayName: String): Boolean
     fun deleteVaultItem(itemId: String): Boolean
+    fun listVaultFolders(): List<String>
+    fun createVaultFolder(name: String)
+    fun renameVaultFolder(oldName: String, newName: String)
+    fun deleteVaultFolder(name: String)
+    fun moveVaultItemsToFolder(itemIds: List<String>, folderName: String): Int
     fun listVaultItems(): List<VaultItemRecord>
     fun listAllVaultItems(): List<VaultItemRecord>
     fun getVaultItem(itemId: String): VaultItemRecord?
@@ -261,6 +268,87 @@ class SqlCipherSpaceDatabase private constructor(
         }
     }
 
+    override fun listVaultFolders(): List<String> {
+        val out = mutableListOf<String>()
+        db.rawQuery(
+            """
+            SELECT name FROM vault_folders
+            UNION
+            SELECT DISTINCT folder_name FROM vault_items WHERE status = 'COMMITTED' AND folder_name != ''
+            ORDER BY 1 COLLATE NOCASE ASC
+            """.trimIndent(),
+            null
+        ).use { cursor ->
+            while (cursor.moveToNext()) {
+                val n = cursor.getString(0)?.trim().orEmpty()
+                if (n.isNotEmpty()) out.add(n)
+            }
+        }
+        return out
+    }
+
+    override fun createVaultFolder(name: String) {
+        val values = ContentValues().apply {
+            put("name", name)
+            put("created_at", System.currentTimeMillis())
+        }
+        db.insertWithOnConflict("vault_folders", null, values, SQLiteDatabase.CONFLICT_IGNORE)
+    }
+
+    override fun renameVaultFolder(oldName: String, newName: String) {
+        db.beginTransaction()
+        try {
+            val ins = ContentValues().apply {
+                put("name", newName)
+                put("created_at", System.currentTimeMillis())
+            }
+            db.insertWithOnConflict("vault_folders", null, ins, SQLiteDatabase.CONFLICT_IGNORE)
+            if (oldName != newName) {
+                db.delete("vault_folders", "name = ?", arrayOf(oldName))
+            }
+            val upd = ContentValues().apply { put("folder_name", newName) }
+            db.update("vault_items", upd, "folder_name = ?", arrayOf(oldName))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun deleteVaultFolder(name: String) {
+        db.beginTransaction()
+        try {
+            db.delete("vault_folders", "name = ?", arrayOf(name))
+            val upd = ContentValues().apply { put("folder_name", "") }
+            db.update("vault_items", upd, "folder_name = ?", arrayOf(name))
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    override fun moveVaultItemsToFolder(itemIds: List<String>, folderName: String): Int {
+        if (itemIds.isEmpty()) return 0
+        db.beginTransaction()
+        return try {
+            if (folderName.isNotEmpty()) {
+                val ins = ContentValues().apply {
+                    put("name", folderName)
+                    put("created_at", System.currentTimeMillis())
+                }
+                db.insertWithOnConflict("vault_folders", null, ins, SQLiteDatabase.CONFLICT_IGNORE)
+            }
+            val upd = ContentValues().apply { put("folder_name", folderName) }
+            var moved = 0
+            for (id in itemIds) {
+                moved += db.update("vault_items", upd, "id = ? AND status = 'COMMITTED'", arrayOf(id))
+            }
+            db.setTransactionSuccessful()
+            moved
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     override fun listVaultItems(): List<VaultItemRecord> = queryItems("WHERE status = 'COMMITTED'")
 
     override fun listAllVaultItems(): List<VaultItemRecord> = queryItems("")
@@ -420,6 +508,7 @@ class SqlCipherSpaceDatabase private constructor(
         put("source_uri", item.sourceUri)
         put("source_delete_state", item.sourceDeleteState)
         put("source_index_state", item.sourceIndexState)
+        put("folder_name", item.folderName)
     }
 
     private fun readItemRow(cursor: android.database.Cursor): VaultItemRecord = VaultItemRecord(
@@ -439,7 +528,8 @@ class SqlCipherSpaceDatabase private constructor(
         status = cursor.getString(13) ?: "COMMITTED",
         sourceUri = if (cursor.isNull(14)) null else cursor.getString(14),
         sourceDeleteState = cursor.getString(15) ?: "KEPT",
-        sourceIndexState = cursor.getString(16) ?: "NOT_APPLICABLE"
+        sourceIndexState = cursor.getString(16) ?: "NOT_APPLICABLE",
+        folderName = cursor.getString(17) ?: ""
     )
 
     private fun readDeleteRow(cursor: android.database.Cursor): DeleteRequestRecord = DeleteRequestRecord(
@@ -467,7 +557,8 @@ class SqlCipherSpaceDatabase private constructor(
                 """
                 SELECT id, file_uuid, display_name, ext, mime, plaintext_size,
                        duration_ms, width, height, subtitle_count, has_thumbnail,
-                       sha256_hex, created_at, status, source_uri, source_delete_state, source_index_state
+                       sha256_hex, created_at, status, source_uri, source_delete_state, source_index_state,
+                       folder_name
                 FROM vault_items
                 """.trimIndent()
             )
@@ -566,7 +657,8 @@ class SqlCipherSpaceDatabase private constructor(
                             created_at INTEGER NOT NULL,
                             source_uri TEXT,
                             source_delete_state TEXT NOT NULL DEFAULT 'KEPT',
-                            source_index_state TEXT NOT NULL DEFAULT 'NOT_APPLICABLE'
+                            source_index_state TEXT NOT NULL DEFAULT 'NOT_APPLICABLE',
+                            folder_name TEXT NOT NULL DEFAULT ''
                         )
                         """.trimIndent()
                     )
@@ -585,7 +677,8 @@ class SqlCipherSpaceDatabase private constructor(
                     )
                     createDeleteRequestsTable(db)
                     createNasServersTable(db)
-                    db.execSQL("PRAGMA user_version = 4")
+                    createVaultFoldersTable(db)
+                    db.execSQL("PRAGMA user_version = 5")
                     db.setTransactionSuccessful()
                 } finally {
                     db.endTransaction()
@@ -611,7 +704,11 @@ class SqlCipherSpaceDatabase private constructor(
                     if (version < 4) {
                         createNasServersTable(db)
                     }
-                    db.execSQL("PRAGMA user_version = 4")
+                    if (version < 5) {
+                        db.execSQL("ALTER TABLE vault_items ADD COLUMN folder_name TEXT NOT NULL DEFAULT ''")
+                        createVaultFoldersTable(db)
+                    }
+                    db.execSQL("PRAGMA user_version = 5")
                     db.setTransactionSuccessful()
                 } finally {
                     db.endTransaction()
@@ -650,6 +747,17 @@ class SqlCipherSpaceDatabase private constructor(
                     password TEXT NOT NULL DEFAULT '',
                     allow_plaintext_no_auth INTEGER NOT NULL DEFAULT 0,
                     trusted_cert_sha256 TEXT,
+                    created_at INTEGER NOT NULL
+                )
+                """.trimIndent()
+            )
+        }
+
+        private fun createVaultFoldersTable(db: SQLiteDatabase) {
+            db.execSQL(
+                """
+                CREATE TABLE IF NOT EXISTS vault_folders (
+                    name TEXT PRIMARY KEY NOT NULL,
                     created_at INTEGER NOT NULL
                 )
                 """.trimIndent()
