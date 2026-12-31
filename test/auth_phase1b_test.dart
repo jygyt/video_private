@@ -28,6 +28,9 @@ class FakeVaultService implements VaultService {
   int _sessionCounter = 1;
   int lockCalls = 0;
   int importCalls = 0;
+  PickerRecovery? pendingPicker;
+  int resumedImports = 0;
+  bool pickerGrantExpired = false;
   int exportCalls = 0;
   int healthCheckCalls = 0;
   int deleteOriginalCalls = 0;
@@ -50,6 +53,15 @@ class FakeVaultService implements VaultService {
   final Map<String, Uint8List> thumbnails = {};
   final List<String> revokedStreams = [];
   void Function()? _onScreenLocked;
+  void Function(String sessionId, bool visible)? onDeleteConfirmation;
+
+  @override
+  void setOnDeleteConfirmation(
+    void Function(String sessionId, bool visible)? handler,
+  ) {
+    onDeleteConfirmation = handler;
+  }
+
   void Function(int count)? _onPendingShares;
 
   @override
@@ -185,6 +197,30 @@ class FakeVaultService implements VaultService {
   }
 
   @override
+  Future<PickerRecovery?> pickerRecovery(String sessionId) async {
+    if (_sessionId != sessionId) throw const VaultException('locked');
+    return pendingPicker;
+  }
+
+  @override
+  Future<bool> resolvePickerRecovery({
+    required String sessionId,
+    required String requestId,
+    required bool resume,
+  }) async {
+    if (_sessionId != sessionId) throw const VaultException('locked');
+    if (pendingPicker?.requestId != requestId) {
+      throw const VaultException('invalid_state');
+    }
+    pendingPicker = null;
+    if (!resume) return false;
+    if (pickerGrantExpired) throw const VaultException('unreadable');
+    resumedImports++;
+    if (nextImportedItem != null) vaultItems.add(nextImportedItem!);
+    return true;
+  }
+
+  @override
   Future<VaultItem?> importPickCopyOnly({
     required String sessionId,
     bool all = false,
@@ -299,7 +335,9 @@ class FakeVaultService implements VaultService {
     required String realPassword,
     required String decoyPassword,
   }) async {
-    if (_sessionId == null || _sessionId != sessionId || (_activeRole ?? 'real') != 'real') {
+    if (_sessionId == null ||
+        _sessionId != sessionId ||
+        (_activeRole ?? 'real') != 'real') {
       throw const VaultException('locked');
     }
     if (realPassword != password) {
@@ -317,7 +355,9 @@ class FakeVaultService implements VaultService {
     required String sessionId,
     required String realPassword,
   }) async {
-    if (_sessionId == null || _sessionId != sessionId || (_activeRole ?? 'real') != 'real') {
+    if (_sessionId == null ||
+        _sessionId != sessionId ||
+        (_activeRole ?? 'real') != 'real') {
       throw const VaultException('locked');
     }
     if (realPassword != password) {
@@ -452,103 +492,182 @@ void main() {
     },
   );
 
-  test(
-    'A01: background lifecycle activates privacy veil, checks monotonic grace, and screen lock ignores grace',
-    () async {
-      var now = Duration.zero;
-      final fake = FakeVaultService(
-        statusState: VaultStoreStatus.ready,
-        displayName: '个人影院',
-        password: 'StrongPass#2026',
-        autoLockSeconds: 30,
-        startUnlocked: true,
-      );
-      final container = ProviderContainer(
-        overrides: [
-          vaultServiceProvider.overrideWithValue(fake),
-          monotonicClockProvider.overrideWithValue(() => now),
-        ],
-      );
-      addTearDown(container.dispose);
+  test('A01: background lifecycle activates privacy veil, checks monotonic grace, and screen lock ignores grace', () async {
+    var now = Duration.zero;
+    final fake = FakeVaultService(
+      statusState: VaultStoreStatus.ready,
+      displayName: '个人影院',
+      password: 'StrongPass#2026',
+      autoLockSeconds: 30,
+      startUnlocked: true,
+    );
+    final container = ProviderContainer(
+      overrides: [
+        vaultServiceProvider.overrideWithValue(fake),
+        monotonicClockProvider.overrideWithValue(() => now),
+      ],
+    );
+    addTearDown(container.dispose);
 
-      final auth = container.read(authProvider.notifier);
-      await auth.bootstrap();
-      expect(container.read(authProvider).isUnlocked, isTrue);
+    final auth = container.read(authProvider.notifier);
+    await auth.bootstrap();
+    expect(container.read(authProvider).isUnlocked, isTrue);
 
-      // Add an in-memory library item to ensure locking clears it.
-      container.read(libraryProvider.notifier).add(const [
-        LocalVideo('content://media/9', 'secret.mkv', 1024),
-      ]);
-      expect(container.read(libraryProvider), hasLength(1));
+    // Add an in-memory library item to ensure locking clears it.
+    container.read(libraryProvider.notifier).add(const [
+      LocalVideo('content://media/9', 'secret.mkv', 1024),
+    ]);
+    expect(container.read(libraryProvider), hasLength(1));
 
-      // Going inactive immediately shows privacy veil.
+    // Going inactive immediately shows privacy veil.
+    await auth.onLifecycleChanged(AppLifecycleState.inactive);
+    expect(container.read(authProvider).privacyVeil, isTrue);
+    await auth.onLifecycleChanged(AppLifecycleState.paused);
+
+    // Resume within 30s grace keeps session unlocked and drops veil.
+    now += const Duration(seconds: 15);
+    await auth.onLifecycleChanged(AppLifecycleState.resumed);
+    expect(container.read(authProvider).isUnlocked, isTrue);
+    expect(container.read(authProvider).privacyVeil, isFalse);
+
+    // Going background beyond 30s grace locks BEFORE clearing veil on resume.
+    await auth.onLifecycleChanged(AppLifecycleState.paused);
+    now += const Duration(seconds: 31);
+    await auth.onLifecycleChanged(AppLifecycleState.resumed);
+    expect(container.read(authProvider).isUnlocked, isFalse);
+    expect(container.read(authProvider).phase, AuthPhase.locked);
+    expect(container.read(libraryProvider), isEmpty);
+
+    // Re-unlock and verify native screen lock ignores 30s grace immediately.
+    await auth.unlock('StrongPass#2026');
+    expect(container.read(authProvider).isUnlocked, isTrue);
+    fake.triggerNativeScreenLock();
+    await Future<void>.delayed(Duration.zero);
+    expect(container.read(authProvider).isUnlocked, isFalse);
+    expect(container.read(authProvider).phase, AuthPhase.locked);
+  });
+
+  test('system file picker suppresses immediate auto-lock while still veiling and honoring screen lock', () async {
+    final fake = FakeVaultService(
+      statusState: VaultStoreStatus.ready,
+      displayName: '个人影院',
+      password: 'StrongPass#2026',
+      autoLockSeconds: 0,
+      startUnlocked: true,
+    );
+    final container = ProviderContainer(
+      overrides: [vaultServiceProvider.overrideWithValue(fake)],
+    );
+    addTearDown(container.dispose);
+
+    final auth = container.read(authProvider.notifier);
+    await auth.bootstrap();
+    expect(container.read(authProvider).isUnlocked, isTrue);
+
+    final result = await auth.runWithSystemPicker(() async {
       await auth.onLifecycleChanged(AppLifecycleState.inactive);
+      await auth.onLifecycleChanged(AppLifecycleState.paused);
       expect(container.read(authProvider).privacyVeil, isTrue);
-      await auth.onLifecycleChanged(AppLifecycleState.paused);
-
-      // Resume within 30s grace keeps session unlocked and drops veil.
-      now += const Duration(seconds: 15);
-      await auth.onLifecycleChanged(AppLifecycleState.resumed);
       expect(container.read(authProvider).isUnlocked, isTrue);
-      expect(container.read(authProvider).privacyVeil, isFalse);
-
-      // Going background beyond 30s grace locks BEFORE clearing veil on resume.
-      await auth.onLifecycleChanged(AppLifecycleState.paused);
-      now += const Duration(seconds: 31);
       await auth.onLifecycleChanged(AppLifecycleState.resumed);
-      expect(container.read(authProvider).isUnlocked, isFalse);
-      expect(container.read(authProvider).phase, AuthPhase.locked);
-      expect(container.read(libraryProvider), isEmpty);
+      return 'picked';
+    });
+    expect(result, 'picked');
+    expect(container.read(authProvider).isUnlocked, isTrue);
+    expect(container.read(authProvider).privacyVeil, isFalse);
 
-      // Re-unlock and verify native screen lock ignores 30s grace immediately.
-      await auth.unlock('StrongPass#2026');
-      expect(container.read(authProvider).isUnlocked, isTrue);
+    // System screen off during picker MUST still lock immediately.
+    await auth.runWithSystemPicker(() async {
       fake.triggerNativeScreenLock();
       await Future<void>.delayed(Duration.zero);
-      expect(container.read(authProvider).isUnlocked, isFalse);
+    });
+    expect(container.read(authProvider).isUnlocked, isFalse);
+  });
+
+  test('returning from the picker restores auto-lock while copying', () async {
+    final fake = FakeVaultService(
+      statusState: VaultStoreStatus.ready,
+      startUnlocked: true,
+    );
+    final container = ProviderContainer(
+      overrides: [vaultServiceProvider.overrideWithValue(fake)],
+    );
+    addTearDown(container.dispose);
+    final auth = container.read(authProvider.notifier);
+    await auth.bootstrap();
+    await auth.runWithSystemPicker(() async {
+      await auth.onLifecycleChanged(AppLifecycleState.paused);
+      await auth.onLifecycleChanged(AppLifecycleState.resumed);
+      expect(container.read(authProvider).isUnlocked, isTrue);
+      // The native call still awaits the file copy. Home is now a normal pause.
+      await auth.onLifecycleChanged(AppLifecycleState.paused);
       expect(container.read(authProvider).phase, AuthPhase.locked);
-    },
-  );
+    });
+  });
 
-  test(
-    'system file picker suppresses immediate auto-lock while still veiling and honoring screen lock',
-    () async {
-      final fake = FakeVaultService(
-        statusState: VaultStoreStatus.ready,
-        displayName: '个人影院',
-        password: 'StrongPass#2026',
-        autoLockSeconds: 0,
-        startUnlocked: true,
-      );
-      final container = ProviderContainer(
-        overrides: [vaultServiceProvider.overrideWithValue(fake)],
-      );
-      addTearDown(container.dispose);
+  testWidgets('后台宽限期届满时立即锁定，返回前台会取消旧计时', (tester) async {
+    final fake = FakeVaultService(
+      statusState: VaultStoreStatus.ready,
+      startUnlocked: true,
+      autoLockSeconds: 30,
+    );
+    final container = ProviderContainer(
+      overrides: [vaultServiceProvider.overrideWithValue(fake)],
+    );
+    addTearDown(container.dispose);
+    final auth = container.read(authProvider.notifier);
+    await auth.bootstrap();
+    await auth.onLifecycleChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 15));
+    await auth.onLifecycleChanged(AppLifecycleState.resumed);
+    await tester.pump(const Duration(seconds: 20));
+    expect(container.read(authProvider).isUnlocked, isTrue);
+    await auth.onLifecycleChanged(AppLifecycleState.hidden);
+    await tester.pump(const Duration(seconds: 20));
+    await auth.onLifecycleChanged(AppLifecycleState.paused);
+    await tester.pump(const Duration(seconds: 10));
+    expect(container.read(authProvider).phase, AuthPhase.locked);
+    expect(container.read(authProvider).privacyVeil, isTrue);
+    expect((await fake.status()).locked, isTrue);
+  });
 
-      final auth = container.read(authProvider.notifier);
-      await auth.bootstrap();
-      expect(container.read(authProvider).isUnlocked, isTrue);
+  test('只有当前会话的系统删除确认界面享受选择器宽限', () async {
+    final fake = FakeVaultService(
+      statusState: VaultStoreStatus.ready,
+      startUnlocked: true,
+    );
+    final container = ProviderContainer(
+      overrides: [vaultServiceProvider.overrideWithValue(fake)],
+    );
+    addTearDown(container.dispose);
+    final auth = container.read(authProvider.notifier);
+    await auth.bootstrap();
+    fake.onDeleteConfirmation!('session-1', true);
+    await auth.onLifecycleChanged(AppLifecycleState.paused);
+    expect(container.read(authProvider).isUnlocked, isTrue);
+    fake.onDeleteConfirmation!('session-1', false);
+    await auth.onLifecycleChanged(AppLifecycleState.resumed);
+    fake.onDeleteConfirmation!('expired', true);
+    await auth.onLifecycleChanged(AppLifecycleState.paused);
+    expect(container.read(authProvider).isUnlocked, isFalse);
+  });
 
-      final result = await auth.runWithSystemPicker(() async {
-        await auth.onLifecycleChanged(AppLifecycleState.inactive);
-        await auth.onLifecycleChanged(AppLifecycleState.paused);
-        expect(container.read(authProvider).privacyVeil, isTrue);
-        expect(container.read(authProvider).isUnlocked, isTrue);
-        await auth.onLifecycleChanged(AppLifecycleState.resumed);
-        return 'picked';
-      });
-      expect(result, 'picked');
-      expect(container.read(authProvider).isUnlocked, isTrue);
-      expect(container.read(authProvider).privacyVeil, isFalse);
-
-      // System screen off during picker MUST still lock immediately.
-      await auth.runWithSystemPicker(() async {
-        fake.triggerNativeScreenLock();
-        await Future<void>.delayed(Duration.zero);
-      });
-      expect(container.read(authProvider).isUnlocked, isFalse);
-    },
-  );
+  test('detaching the last view abandons a pending picker and locks', () async {
+    final fake = FakeVaultService(
+      statusState: VaultStoreStatus.ready,
+      startUnlocked: true,
+    );
+    final container = ProviderContainer(
+      overrides: [vaultServiceProvider.overrideWithValue(fake)],
+    );
+    addTearDown(container.dispose);
+    final auth = container.read(authProvider.notifier);
+    await auth.bootstrap();
+    await auth.runWithSystemPicker(() async {
+      await auth.onLifecycleChanged(AppLifecycleState.detached);
+      expect(container.read(authProvider).phase, AuthPhase.locked);
+    });
+  });
 
   testWidgets(
     'Phase 1B settings: change password, update auto-lock grace, view licenses, and lock now',

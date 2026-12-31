@@ -65,6 +65,7 @@ data class DeleteRequestRecord(
 )
 
 interface VaultSpaceDatabase {
+    var pendingPickerId: String?
     fun savePlaybackHistory(keyHash: String, positionMs: Long, durationMs: Long)
     fun getPlaybackHistory(keyHash: String): Long
     fun clearPlaybackHistory()
@@ -80,6 +81,8 @@ interface VaultSpaceDatabase {
     fun upsertRebuiltVaultItem(item: VaultItemRecord)
     fun updateVaultItemStatus(itemId: String, status: String)
     fun updateVaultItemDeleteState(itemId: String, deleteState: String, indexState: String)
+    fun renameVaultItem(itemId: String, newDisplayName: String): Boolean
+    fun deleteVaultItem(itemId: String): Boolean
     fun listVaultItems(): List<VaultItemRecord>
     fun listAllVaultItems(): List<VaultItemRecord>
     fun getVaultItem(itemId: String): VaultItemRecord?
@@ -99,6 +102,23 @@ typealias VaultDatabaseOpener = (dbFile: File, dbKey: ByteArray) -> VaultSpaceDa
 class SqlCipherSpaceDatabase private constructor(
     private val db: SQLiteDatabase
 ) : VaultSpaceDatabase {
+
+    override var pendingPickerId: String?
+        get() = db.rawQuery(
+            "SELECT value FROM space_meta WHERE key = 'pending_picker'",
+            null
+        ).use { if (it.moveToFirst()) it.getString(0) else null }
+        set(value) {
+            if (value == null) {
+                db.delete("space_meta", "key = 'pending_picker'", null)
+            } else {
+                val row = ContentValues().apply {
+                    put("key", "pending_picker")
+                    put("value", value)
+                }
+                check(db.insertWithOnConflict("space_meta", null, row, SQLiteDatabase.CONFLICT_REPLACE) != -1L)
+            }
+        }
 
     override fun savePlaybackHistory(keyHash: String, positionMs: Long, durationMs: Long) {
         if (durationMs > 0 && durationMs - positionMs <= 2_000L) {
@@ -224,20 +244,38 @@ class SqlCipherSpaceDatabase private constructor(
         db.update("vault_items", values, "id = ?", arrayOf(itemId))
     }
 
+    override fun renameVaultItem(itemId: String, newDisplayName: String): Boolean {
+        val values = ContentValues().apply { put("display_name", newDisplayName) }
+        return db.update("vault_items", values, "id = ? AND status = 'COMMITTED'", arrayOf(itemId)) > 0
+    }
+
+    override fun deleteVaultItem(itemId: String): Boolean {
+        db.beginTransaction()
+        return try {
+            db.delete("delete_requests", "item_id = ?", arrayOf(itemId))
+            val removed = db.delete("vault_items", "id = ?", arrayOf(itemId)) > 0
+            db.setTransactionSuccessful()
+            removed
+        } finally {
+            db.endTransaction()
+        }
+    }
+
     override fun listVaultItems(): List<VaultItemRecord> = queryItems("WHERE status = 'COMMITTED'")
 
     override fun listAllVaultItems(): List<VaultItemRecord> = queryItems("")
 
     override fun getVaultItem(itemId: String): VaultItemRecord? {
-        val out = queryItems("WHERE id = ? AND status = 'COMMITTED' LIMIT 1", arrayOf(itemId))
+        val out = queryItems("WHERE id = ? AND status = 'COMMITTED'", arrayOf(itemId), limit = 1)
         return out.firstOrNull()
     }
 
     override fun findCommittedBySha256AndSize(sha256Hex: String, plaintextSize: Long): VaultItemRecord? {
         if (sha256Hex.isEmpty()) return null
         val out = queryItems(
-            "WHERE status = 'COMMITTED' AND sha256_hex = ? AND plaintext_size = ? LIMIT 1",
-            arrayOf(sha256Hex, plaintextSize.toString())
+            "WHERE status = 'COMMITTED' AND sha256_hex = ? AND plaintext_size = ?",
+            arrayOf(sha256Hex, plaintextSize.toString()),
+            limit = 1
         )
         return out.firstOrNull()
     }
@@ -352,19 +390,13 @@ class SqlCipherSpaceDatabase private constructor(
         createdAt = cursor.getLong(10)
     )
 
-    private fun queryItems(whereClause: String, args: Array<String>? = null): List<VaultItemRecord> {
+    private fun queryItems(
+        whereClause: String,
+        args: Array<String>? = null,
+        limit: Int? = null
+    ): List<VaultItemRecord> {
         val out = mutableListOf<VaultItemRecord>()
-        db.rawQuery(
-            """
-            SELECT id, file_uuid, display_name, ext, mime, plaintext_size,
-                   duration_ms, width, height, subtitle_count, has_thumbnail,
-                   sha256_hex, created_at, status, source_uri, source_delete_state, source_index_state
-            FROM vault_items
-            $whereClause
-            ORDER BY created_at DESC
-            """.trimIndent(),
-            args
-        ).use { cursor ->
+        db.rawQuery(buildQueryItemsSql(whereClause, limit), args).use { cursor ->
             while (cursor.moveToNext()) out.add(readItemRow(cursor))
         }
         return out
@@ -429,6 +461,27 @@ class SqlCipherSpaceDatabase private constructor(
     }
 
     companion object {
+        internal fun buildQueryItemsSql(whereClause: String, limit: Int? = null): String {
+            val sb = StringBuilder()
+            sb.append(
+                """
+                SELECT id, file_uuid, display_name, ext, mime, plaintext_size,
+                       duration_ms, width, height, subtitle_count, has_thumbnail,
+                       sha256_hex, created_at, status, source_uri, source_delete_state, source_index_state
+                FROM vault_items
+                """.trimIndent()
+            )
+            if (whereClause.isNotBlank()) {
+                sb.append('\n').append(whereClause.trim())
+            }
+            sb.append("\nORDER BY created_at DESC")
+            if (limit != null) {
+                require(limit > 0) { "Invalid SQL limit: $limit" }
+                sb.append("\nLIMIT ").append(limit)
+            }
+            return sb.toString()
+        }
+
         @Volatile
         private var nativeLoaded = false
 

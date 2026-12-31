@@ -18,6 +18,7 @@ enum class MediaIndexStatus {
 
 enum class NativeDeleteExecution {
     EXECUTED,
+    EXECUTED_WITH_VENDOR_SHADOW,
     USER_CANCELLED,
     NOT_SUPPORTED,
     FAILED

@@ -15,7 +15,7 @@ class VaultAppRuntimeTest {
     val tempFolder = TemporaryFolder()
 
     @Test
-    fun activityDestroyDuringSystemPickerDoesNotRejectTasksOrWipeSession() {
+    fun activityDestroyDuringSystemPickerDoesNotRejectWorkerTasks() {
         val root = tempFolder.newFolder("runtime_root")
         val stubKdf = object : Argon2Kdf {
             override fun deriveKey(
@@ -30,10 +30,9 @@ class VaultAppRuntimeTest {
         val manager = VaultSessionManager(root, SlotConfigStore(root, stubKdf))
         val runtime = VaultAppRuntimeHolder(root, vaultManager = manager)
         try {
-            runtime.beginSystemPicker()
             // Simulate Huawei destroying MainActivity while picker is open:
             // runtime must NOT shut down worker or reject tasks!
-            runtime.onActivityDestroyed(isFinishing = true, isChangingConfigurations = false)
+            runtime.onActivityDestroyed(isFinishing = true, isChangingConfigurations = false, pickerAbandoned = true)
 
             val ran = AtomicBoolean(false)
             val latch = CountDownLatch(1)
@@ -43,10 +42,6 @@ class VaultAppRuntimeTest {
             }
             assertTrue(latch.await(3, TimeUnit.SECONDS))
             assertTrue(ran.get())
-            assertTrue(runtime.isSystemPickerActive())
-
-            runtime.endSystemPicker()
-            assertFalse(runtime.isSystemPickerActive())
         } finally {
             runtime.shutdownForTests()
         }

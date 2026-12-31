@@ -49,6 +49,7 @@ private class Phase1DTestArgon2 : Argon2Kdf {
 }
 
 private class Phase1DMemoryDb : VaultSpaceDatabase {
+    override var pendingPickerId: String? = null
     private val history = mutableMapOf<String, Long>()
     val items = linkedMapOf<String, VaultItemRecord>()
     val jobs = linkedMapOf<String, ImportJobRecord>()
@@ -108,6 +109,19 @@ private class Phase1DMemoryDb : VaultSpaceDatabase {
         check(!closed)
         val cur = items[itemId] ?: return
         items[itemId] = cur.copy(sourceDeleteState = deleteState, sourceIndexState = indexState)
+    }
+
+    override fun renameVaultItem(itemId: String, newDisplayName: String): Boolean {
+        check(!closed)
+        val cur = items[itemId]?.takeIf { it.status == "COMMITTED" } ?: return false
+        items[itemId] = cur.copy(displayName = newDisplayName)
+        return true
+    }
+
+    override fun deleteVaultItem(itemId: String): Boolean {
+        check(!closed)
+        deleteRequests.entries.removeIf { it.value.itemId == itemId }
+        return items.remove(itemId) != null
     }
 
     override fun listVaultItems(): List<VaultItemRecord> {
@@ -281,6 +295,36 @@ class VaultRecoveryAndDeleteTest {
             assertNotNull(items.firstOrNull { it.id == item1.id })
         } finally {
             manager.close()
+        }
+    }
+
+    @Test
+    fun lockDuringOriginalCheckStopsReadingAndNeverIssuesDelete() {
+        val root = tempFolder.newFolder()
+        val accessor = FakeSourceAccessor()
+        VaultSessionManager(
+            noBackupRoot = root,
+            slotStore = SlotConfigStore(root, Phase1DTestArgon2()),
+            dbOpener = { _, _ -> Phase1DMemoryDb() },
+            delayHandler = {}
+        ).use { manager ->
+            val sid = manager.setup("私密空间", "Pass1D#Delete".toCharArray()).sessionId!!
+            val uri = "content://media/external/video/media/11"
+            val video = Random(55).nextBytes(65536 * 3)
+            accessor.put(uri, video)
+            val item = manager.importCopyOnly(sid, video.inputStream(),
+                VprivWriteMeta("video.mp4", "mp4", "video/mp4"), sourceUri = uri)
+            var lastRead = 0L
+            val result = manager.deleteOriginalVerified(sid, item.id, accessor) {
+                if (it.stage == TransferStage.CHECKING_ORIGINAL && it.bytes > 0) {
+                    lastRead = it.bytes
+                    manager.lock()
+                }
+            }
+            assertEquals(65536L, lastRead)
+            assertEquals(DeleteStatus.KEPT, result.deleteStatus)
+            assertEquals(0, accessor.deleteInvokeCount)
+            assertTrue(accessor.files.containsKey(uri))
         }
     }
 

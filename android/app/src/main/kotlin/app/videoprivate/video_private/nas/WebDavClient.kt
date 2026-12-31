@@ -2,8 +2,14 @@ package app.videoprivate.video_private.nas
 
 import app.videoprivate.video_private.vault.LocalVideoScanner
 import app.videoprivate.video_private.vault.VprivFormat
+import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.ByteArrayOutputStream
 import java.io.IOException
+import java.io.InputStream
 import java.net.HttpURLConnection
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.net.URI
 import java.net.URL
 import java.net.URLDecoder
@@ -15,6 +21,8 @@ import java.security.cert.X509Certificate
 import java.util.Base64
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
+import javax.net.ssl.SSLSocket
+import javax.net.ssl.SSLSocketFactory
 import javax.net.ssl.TrustManagerFactory
 import javax.net.ssl.X509TrustManager
 
@@ -126,6 +134,7 @@ object WebDavHttpClient {
     private const val CONNECT_TIMEOUT_MS = 10_000
     private const val READ_TIMEOUT_MS = 20_000
     private const val MAX_REDIRECTS = 3
+    private const val MAX_PROPFIND_BODY_BYTES = 16 * 1024 * 1024
 
     fun buildAuthHeader(server: NasServerConfig): String? {
         if (server.username.isEmpty() && server.password.isEmpty()) return null
@@ -229,23 +238,181 @@ object WebDavHttpClient {
             server.allowPlaintextNoAuth
         )
         val url = if (subPath.isBlank()) server.baseUrl else resolveUrl(server.baseUrl, subPath)
-        val conn = openConnection(
-            targetUrl = url,
-            method = "PROPFIND",
-            server = server,
-            extraHeaders = mapOf("Depth" to "1", "Content-Type" to "application/xml; charset=utf-8")
-        )
-        try {
-            val code = conn.responseCode
-            if (code !in 200..299) {
-                throw IOException("WebDAV PROPFIND failed: HTTP $code")
+        val (finalUrl, xml) = executePropfind(url, server)
+        val reqPath = URI(finalUrl).rawPath ?: "/"
+        return WebDavPropfindParser.parse(xml, reqPath)
+    }
+
+    /**
+     * Android's built-in HttpURLConnectionImpl rejects custom HTTP verbs like PROPFIND
+     * with ProtocolException. Execute PROPFIND directly over Socket/SSLSocket while
+     * preserving TLS certificate pinning, HTTPS hostname verification, redirect limits,
+     * and strict N01 same-origin HTTPS credential gating.
+     */
+    private fun executePropfind(targetUrl: String, server: NasServerConfig): Pair<String, String> {
+        var currentUrl = targetUrl
+        val originUri = URI(targetUrl)
+        val authHeader = buildAuthHeader(server)
+
+        for (hop in 0..MAX_REDIRECTS) {
+            val curUri = URI(currentUrl)
+            val scheme = curUri.scheme?.lowercase()
+                ?: throw IOException("Missing scheme in WebDAV URL")
+            val host = curUri.host?.takeIf { it.isNotBlank() }
+                ?: throw IOException("Missing host in WebDAV URL")
+            val port = effectivePort(curUri)
+            val sameOrigin = scheme.equals(originUri.scheme, true) &&
+                host.equals(originUri.host, true) &&
+                port == effectivePort(originUri)
+            val sendAuth = authHeader != null && sameOrigin && scheme == "https"
+
+            val rawSocket = Socket()
+            rawSocket.connect(InetSocketAddress(host, port), CONNECT_TIMEOUT_MS)
+            rawSocket.soTimeout = READ_TIMEOUT_MS
+            val socket: Socket = if (scheme == "https") {
+                val factory: SSLSocketFactory = buildPinningSslContext(server.trustedCertSha256)
+                    ?.socketFactory
+                    ?: (SSLSocketFactory.getDefault() as SSLSocketFactory)
+                val sslSock = factory.createSocket(rawSocket, host, port, true) as SSLSocket
+                sslSock.soTimeout = READ_TIMEOUT_MS
+                if (server.trustedCertSha256.isNullOrBlank()) {
+                    val params = sslSock.sslParameters
+                    params.endpointIdentificationAlgorithm = "HTTPS"
+                    sslSock.sslParameters = params
+                }
+                sslSock.startHandshake()
+                sslSock
+            } else if (scheme == "http") {
+                rawSocket
+            } else {
+                rawSocket.close()
+                throw IOException("Unsupported WebDAV scheme: $scheme")
             }
-            val xml = conn.inputStream.bufferedReader(StandardCharsets.UTF_8).use { it.readText() }
-            val reqPath = URI(url).rawPath ?: "/"
-            return WebDavPropfindParser.parse(xml, reqPath)
-        } finally {
-            conn.disconnect()
+
+            socket.use { sock ->
+                val rawPath = curUri.rawPath.takeUnless { it.isNullOrEmpty() } ?: "/"
+                val rawTarget = if (curUri.rawQuery.isNullOrEmpty()) rawPath else "$rawPath?${curUri.rawQuery}"
+                val hostHeader = if ((scheme == "http" && port == 80) || (scheme == "https" && port == 443)) {
+                    host
+                } else {
+                    "$host:$port"
+                }
+                val req = StringBuilder()
+                req.append("PROPFIND ").append(rawTarget).append(" HTTP/1.1\r\n")
+                req.append("Host: ").append(hostHeader).append("\r\n")
+                req.append("Depth: 1\r\n")
+                req.append("Content-Type: application/xml; charset=utf-8\r\n")
+                req.append("Content-Length: 0\r\n")
+                req.append("Connection: close\r\n")
+                if (sendAuth) {
+                    req.append("Authorization: ").append(authHeader).append("\r\n")
+                }
+                req.append("\r\n")
+                val out = BufferedOutputStream(sock.getOutputStream())
+                out.write(req.toString().toByteArray(StandardCharsets.US_ASCII))
+                out.flush()
+
+                val input = BufferedInputStream(sock.getInputStream())
+                val statusLine = readAsciiLine(input)
+                    ?: throw IOException("Empty HTTP response to WebDAV PROPFIND")
+                val statusParts = statusLine.split(' ')
+                val code = statusParts.getOrNull(1)?.toIntOrNull()
+                    ?: throw IOException("Malformed HTTP status line: $statusLine")
+                val headers = HashMap<String, String>()
+                var headerCount = 0
+                while (headerCount < 128) {
+                    val line = readAsciiLine(input) ?: break
+                    if (line.isEmpty()) break
+                    val colon = line.indexOf(':')
+                    if (colon > 0) {
+                        headers[line.substring(0, colon).trim().lowercase()] =
+                            line.substring(colon + 1).trim()
+                    }
+                    headerCount++
+                }
+
+                if (code in setOf(301, 302, 303, 307, 308) && hop < MAX_REDIRECTS) {
+                    val loc = headers["location"]
+                    if (loc.isNullOrBlank()) throw IOException("Redirect without Location")
+                    currentUrl = curUri.resolve(loc).toASCIIString()
+                    continue
+                }
+                if (code !in 200..299) {
+                    throw IOException("WebDAV PROPFIND failed: HTTP $code")
+                }
+
+                val bodyBytes = when {
+                    headers["transfer-encoding"]?.contains("chunked", ignoreCase = true) == true ->
+                        readChunkedBody(input)
+                    headers["content-length"] != null -> {
+                        val cl = headers["content-length"]!!.toLongOrNull()
+                            ?: throw IOException("Invalid Content-Length")
+                        if (cl < 0 || cl > MAX_PROPFIND_BODY_BYTES) {
+                            throw IOException("WebDAV response too large: $cl")
+                        }
+                        readExactBytes(input, cl.toInt())
+                    }
+                    else -> readBoundedEof(input)
+                }
+                return currentUrl to String(bodyBytes, StandardCharsets.UTF_8)
+            }
         }
+        throw IOException("Too many redirects")
+    }
+
+    private fun readAsciiLine(input: InputStream): String? {
+        val sb = StringBuilder()
+        while (sb.length < 8192) {
+            val b = input.read()
+            if (b < 0) return if (sb.isEmpty()) null else sb.toString()
+            if (b == '\n'.code) break
+            if (b != '\r'.code) sb.append(b.toChar())
+        }
+        return sb.toString()
+    }
+
+    private fun readExactBytes(input: InputStream, length: Int): ByteArray {
+        val out = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val n = input.read(out, offset, length - offset)
+            if (n < 0) break
+            offset += n
+        }
+        return if (offset == length) out else out.copyOf(offset)
+    }
+
+    private fun readChunkedBody(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        while (true) {
+            val sizeLine = readAsciiLine(input) ?: break
+            val hex = sizeLine.substringBefore(';').trim()
+            val chunkLen = hex.toIntOrNull(16)
+                ?: throw IOException("Invalid chunked size: $sizeLine")
+            if (chunkLen == 0) break
+            if (out.size() + chunkLen > MAX_PROPFIND_BODY_BYTES) {
+                throw IOException("Chunked WebDAV response exceeded limit")
+            }
+            val chunk = readExactBytes(input, chunkLen)
+            if (chunk.size != chunkLen) throw IOException("Truncated HTTP chunk")
+            out.write(chunk)
+            readAsciiLine(input) // consume trailing CRLF
+        }
+        return out.toByteArray()
+    }
+
+    private fun readBoundedEof(input: InputStream): ByteArray {
+        val out = ByteArrayOutputStream()
+        val buf = ByteArray(8192)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            if (out.size() + n > MAX_PROPFIND_BODY_BYTES) {
+                throw IOException("WebDAV response exceeded limit")
+            }
+            out.write(buf, 0, n)
+        }
+        return out.toByteArray()
     }
 
     fun readSubtitleBytes(server: NasServerConfig, remotePath: String): ByteArray {
@@ -261,8 +428,8 @@ object WebDavHttpClient {
         }
     }
 
-    private fun configureTls(conn: HttpsURLConnection, trustedCertSha256: String?) {
-        if (trustedCertSha256.isNullOrBlank()) return
+    private fun buildPinningSslContext(trustedCertSha256: String?): SSLContext? {
+        if (trustedCertSha256.isNullOrBlank()) return null
         val expected = trustedCertSha256.lowercase().replace(":", "").trim()
         val defaultTmf = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm()).apply {
             init(null as java.security.KeyStore?)
@@ -281,9 +448,13 @@ object WebDavHttpClient {
                 throw UntrustedCertificateException(actualSha, "Pinned certificate fingerprint changed")
             }
         }
-        val ssl = SSLContext.getInstance("TLS").apply {
+        return SSLContext.getInstance("TLS").apply {
             init(null, arrayOf(pinningTm), SecureRandom())
         }
+    }
+
+    private fun configureTls(conn: HttpsURLConnection, trustedCertSha256: String?) {
+        val ssl = buildPinningSslContext(trustedCertSha256) ?: return
         conn.sslSocketFactory = ssl.socketFactory
         // Self-signed LAN IPs pinned by explicit user SHA-256 fingerprint.
         conn.setHostnameVerifier { _, _ -> true }

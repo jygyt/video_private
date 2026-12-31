@@ -23,6 +23,7 @@ import java.nio.file.StandardCopyOption
 import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -102,6 +103,11 @@ data class ImportCheckResult(
     val duplicateSkipped: Boolean
 )
 
+// The selected URI stays in the Activity. Only the random request ID is saved.
+class ReturnedPickerResult(val requestId: String, val uri: String?)
+
+data class PickerRecovery(val requestId: String, val canResume: Boolean)
+
 class VaultSessionManager(
     private val noBackupRoot: File,
     private val slotStore: SlotConfigStore = SlotConfigStore(noBackupRoot),
@@ -128,11 +134,19 @@ class VaultSessionManager(
     ) {
         val activeReaders = ConcurrentHashMap.newKeySet<VprivReader>()
         val activeCancels = ConcurrentHashMap.newKeySet<AtomicBoolean>()
+        val transferStreams = mutableSetOf<Closeable>()
+        var rebuilding = false
         val activeNasStreams = ConcurrentHashMap<String, ActiveNasStream>()
 
         fun closeAndWipe() {
             for (flag in activeCancels) flag.set(true)
             activeCancels.clear()
+            // A provider pipe may be blocked in read/write. Never wait on its
+            // close callback under the session lock or on the Activity thread.
+            for (stream in transferStreams) {
+                CompletableFuture.runAsync { runCatching { stream.close() } }
+            }
+            transferStreams.clear()
             for (reader in activeReaders) runCatching { reader.close() }
             activeReaders.clear()
             for (nas in activeNasStreams.values) runCatching { nas.source.close() }
@@ -146,6 +160,16 @@ class VaultSessionManager(
     private var active: ActiveSession? = null
     private var proxy: LocalMediaProxy? = null
     private var consecutiveFailures = 0
+
+    private inline fun <T : Closeable, R> T.useForTransfer(sessionId: String, block: (T) -> R): R =
+        use { stream ->
+            synchronized(lock) { requireSessionLocked(sessionId).transferStreams.add(stream) }
+            try {
+                block(stream)
+            } finally {
+                synchronized(lock) { active?.transferStreams?.remove(stream) }
+            }
+        }
 
     fun status(): VaultSnapshot = synchronized(lock) {
         val inspection = slotStore.inspect()
@@ -288,6 +312,37 @@ class VaultSessionManager(
         active?.sessionId == sessionId
     }
 
+    fun beginPickerImport(sessionId: String): String = synchronized(lock) {
+        val db = requireSessionLocked(sessionId).database
+        UUID.randomUUID().toString().also { db.pendingPickerId = it }
+    }
+
+    fun pickerRecovery(sessionId: String, returned: ReturnedPickerResult?): PickerRecovery? = synchronized(lock) {
+        val db = requireSessionLocked(sessionId).database
+        val requestId = db.pendingPickerId ?: return null
+        val matched = returned?.takeIf { it.requestId == requestId }
+        if (matched != null && matched.uri == null) {
+            // A cancellation can arrive while this space is locked.
+            db.pendingPickerId = null
+            return null
+        }
+        PickerRecovery(requestId, matched != null)
+    }
+
+    // Check and consume together: an old callback must never consume a newer
+    // request or authorize an import into another unlocked space.
+    fun finishPickerImport(
+        sessionId: String,
+        requestId: String,
+        returned: ReturnedPickerResult? = null
+    ): String? = synchronized(lock) {
+        val db = requireSessionLocked(sessionId).database
+        check(db.pendingPickerId == requestId)
+        if (returned != null) check(returned.requestId == requestId && returned.uri != null)
+        db.pendingPickerId = null
+        returned?.uri
+    }
+
     fun saveHistory(sessionId: String, keyHash: String, positionMs: Long, durationMs: Long) =
         synchronized(lock) {
             val session = requireSessionLocked(sessionId)
@@ -336,7 +391,9 @@ class VaultSessionManager(
         subtitles: List<VprivSubtitleInput> = emptyList(),
         sourceUri: String? = null,
         skipIfDuplicate: Boolean = false,
-        cancelled: AtomicBoolean? = null
+        cancelled: AtomicBoolean? = null,
+        expectedSize: Long? = null,
+        onProgress: ((TransferProgress) -> Unit)? = null
     ): ImportCheckResult {
         val jobId = UUID.randomUUID().toString()
         val fileUuid = UUID.randomUUID().toString()
@@ -348,14 +405,17 @@ class VaultSessionManager(
         synchronized(lock) {
             val session = requireSessionLocked(sessionId)
             spaceDir = session.spaceDir
+            check(!session.rebuilding) { "Index rebuild in progress" }
+            session.database.upsertImportJob(jobId, fileUuid, "ENCRYPTING", null, null)
             vmkCopy = session.vmk.copyOf()
             session.activeCancels.add(opCancel)
-            session.database.upsertImportJob(jobId, fileUuid, "ENCRYPTING", null, null)
+            session.transferStreams.add(videoStream)
         }
 
         val tmpFile = File(spaceDir, "$fileUuid.vpriv.tmp")
         val finalFile = File(spaceDir, "$fileUuid.vpriv")
         try {
+            onProgress?.invoke(TransferProgress(TransferStage.ENCRYPTING, 0, expectedSize))
             val writeResult = VprivWriter.writeToFile(
                 targetFile = tmpFile,
                 vmk = vmkCopy,
@@ -363,8 +423,20 @@ class VaultSessionManager(
                 metadata = metadata,
                 thumbnailBytes = thumbnailBytes,
                 subtitles = subtitles,
-                cancelled = opCancel
+                cancelled = opCancel,
+                onProgress = { bytes ->
+                    if (expectedSize != null && bytes > expectedSize) {
+                        throw VprivFormatException("Source grew during import")
+                    }
+                    onProgress?.invoke(TransferProgress(TransferStage.ENCRYPTING, bytes, expectedSize))
+                }
             )
+            synchronized(lock) { active?.transferStreams?.remove(videoStream) }
+            val size = writeResult.plaintextSize
+            if (expectedSize != null && size != expectedSize) {
+                throw VprivFormatException("Source length mismatch")
+            }
+            if (opCancel.get()) throw VprivFormatException("Import cancelled")
             synchronized(lock) {
                 val session = requireSessionLocked(sessionId)
                 session.database.upsertImportJob(
@@ -376,7 +448,10 @@ class VaultSessionManager(
                 )
             }
 
-            val verified = VprivVerifier.verifyFullReadback(tmpFile, vmkCopy, writeResult, opCancel)
+            onProgress?.invoke(TransferProgress(TransferStage.VERIFYING_IMPORT, 0, size))
+            val verified = VprivVerifier.verifyFullReadback(tmpFile, vmkCopy, writeResult, opCancel) { bytes ->
+                onProgress?.invoke(TransferProgress(TransferStage.VERIFYING_IMPORT, bytes, size))
+            }
             if (opCancel.get()) throw VprivFormatException("Import cancelled")
 
             if (skipIfDuplicate) {
@@ -469,6 +544,7 @@ class VaultSessionManager(
         } finally {
             VaultCrypto.wipe(vmkCopy)
             synchronized(lock) {
+                active?.transferStreams?.remove(videoStream)
                 active?.activeCancels?.remove(opCancel)
             }
         }
@@ -485,13 +561,17 @@ class VaultSessionManager(
         val pendingJobs: List<ImportJobRecord>
         val existingItems: List<VaultItemRecord>
         val pendingDeletes: Int
+        val opCancel = AtomicBoolean(false)
         synchronized(lock) {
             val session = requireSessionLocked(sessionId)
+            check(!session.rebuilding && session.activeCancels.isEmpty()) { "Vault busy" }
             spaceDir = session.spaceDir
-            vmkCopy = session.vmk.copyOf()
             pendingJobs = session.database.listPendingImportJobs()
             existingItems = session.database.listAllVaultItems()
             pendingDeletes = session.database.listPendingDeleteRequests().size
+            vmkCopy = session.vmk.copyOf()
+            session.rebuilding = true
+            session.activeCancels.add(opCancel)
         }
 
         var tempCleaned = 0
@@ -507,8 +587,9 @@ class VaultSessionManager(
                 val finalFile = File(spaceDir, "${job.targetUuid}.vpriv")
                 if (tmp.exists() && !finalFile.exists()) {
                     val tmpValid = runCatching {
-                        VprivVerifier.verifyFullReadback(tmp, vmkCopy)
+                        VprivVerifier.verifyFullReadback(tmp, vmkCopy, cancelled = opCancel)
                     }.getOrNull()
+                    if (opCancel.get()) throw SecurityException("Rebuild interrupted")
                     if (tmpValid != null && job.state == "COMMITTING") {
                         runCatching {
                             Files.move(tmp.toPath(), finalFile.toPath(), StandardCopyOption.ATOMIC_MOVE)
@@ -541,8 +622,9 @@ class VaultSessionManager(
                     continue
                 }
                 val verified = runCatching {
-                    VprivVerifier.verifyFullReadback(file, vmkCopy)
+                    VprivVerifier.verifyFullReadback(file, vmkCopy, cancelled = opCancel)
                 }.getOrNull()
+                if (opCancel.get()) throw SecurityException("Rebuild interrupted")
                 if (verified == null ||
                     verified.plaintextSize != item.plaintextSize ||
                     (item.sha256Hex.isNotEmpty() && verified.videoSha256Hex != item.sha256Hex)
@@ -565,8 +647,9 @@ class VaultSessionManager(
                 val uuid = file.name.removeSuffix(".vpriv")
                 if (uuid in knownUuids) continue
                 val verified = runCatching {
-                    VprivVerifier.verifyFullReadback(file, vmkCopy)
+                    VprivVerifier.verifyFullReadback(file, vmkCopy, cancelled = opCancel)
                 }.getOrNull()
+                if (opCancel.get()) throw SecurityException("Rebuild interrupted")
                 if (verified == null) {
                     // Corrupted or wrong-space file: preserve untouched on disk!
                     corrupted++
@@ -619,6 +702,12 @@ class VaultSessionManager(
             )
         } finally {
             VaultCrypto.wipe(vmkCopy)
+            synchronized(lock) {
+                active?.takeIf { it.sessionId == sessionId }?.let {
+                    it.rebuilding = false
+                    it.activeCancels.remove(opCancel)
+                }
+            }
         }
     }
 
@@ -632,8 +721,10 @@ class VaultSessionManager(
     fun deleteOriginalVerified(
         sessionId: String,
         itemId: String,
-        accessor: SourceFileAccessor
+        accessor: SourceFileAccessor,
+        onProgress: ((TransferProgress) -> Unit)? = null
     ): DeleteOutcome {
+        val opCancel = AtomicBoolean(false)
         val item: VaultItemRecord
         val vprivFile: File
         val vmkCopy: ByteArray
@@ -643,6 +734,7 @@ class VaultSessionManager(
                 ?: return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "item_not_committed")
             vprivFile = File(session.spaceDir, "${item.fileUuid}.vpriv")
             vmkCopy = session.vmk.copyOf()
+            session.activeCancels.add(opCancel)
         }
 
         try {
@@ -656,8 +748,14 @@ class VaultSessionManager(
 
             // Step 1 (D03): Full readback verification of the committed vault copy.
             val vaultVerified = runCatching {
-                VprivVerifier.verifyFullReadback(vprivFile, vmkCopy)
+                onProgress?.invoke(TransferProgress(TransferStage.CHECKING_COPY, 0, item.plaintextSize))
+                VprivVerifier.verifyFullReadback(vprivFile, vmkCopy, cancelled = opCancel) { bytes ->
+                    onProgress?.invoke(TransferProgress(TransferStage.CHECKING_COPY, bytes, item.plaintextSize))
+                }
             }.getOrNull()
+            if (opCancel.get()) {
+                return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "cancelled")
+            }
             if (vaultVerified == null ||
                 vaultVerified.plaintextSize != item.plaintextSize ||
                 vaultVerified.videoSha256Hex != item.sha256Hex
@@ -683,7 +781,9 @@ class VaultSessionManager(
             val sourceStream = accessor.openInputStream(sourceUri)
                 ?: return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "source_unreadable")
             val (actualLen, actualSha) = try {
-                hashStream(sourceStream)
+                hashStream(sessionId, sourceStream, opCancel) { bytes ->
+                    onProgress?.invoke(TransferProgress(TransferStage.CHECKING_ORIGINAL, bytes, item.plaintextSize))
+                }
             } catch (_: Exception) {
                 return DeleteOutcome(itemId, null, DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "source_unreadable")
             }
@@ -710,6 +810,9 @@ class VaultSessionManager(
             }
 
             val execution = try {
+                if (opCancel.get()) {
+                    return DeleteOutcome(itemId, requestId, DeleteStatus.KEPT, MediaIndexStatus.PENDING, "cancelled")
+                }
                 accessor.executePermanentDelete(sourceUri)
             } catch (_: Exception) {
                 // Leave DELETE_UNKNOWN persisted for query-only reconciliation after recovery.
@@ -725,6 +828,7 @@ class VaultSessionManager(
             )
         } finally {
             VaultCrypto.wipe(vmkCopy)
+            synchronized(lock) { active?.activeCancels?.remove(opCancel) }
         }
     }
 
@@ -790,7 +894,8 @@ class VaultSessionManager(
                 Quad(DeleteStatus.NOT_SUPPORTED, MediaIndexStatus.NOT_APPLICABLE, "COMPLETED", "source_not_deletable")
             NativeDeleteExecution.FAILED ->
                 Quad(DeleteStatus.KEPT, MediaIndexStatus.NOT_APPLICABLE, "COMPLETED", "delete_failed")
-            NativeDeleteExecution.EXECUTED -> {
+            NativeDeleteExecution.EXECUTED,
+            NativeDeleteExecution.EXECUTED_WITH_VENDOR_SHADOW -> {
                 val fileState = accessor.queryExists(request.sourceUri)
                 val idxState = if (!isMediaStore) {
                     MediaIndexStatus.UNVERIFIABLE
@@ -801,8 +906,13 @@ class VaultSessionManager(
                         SourceExistence.UNKNOWN -> MediaIndexStatus.UNVERIFIABLE
                     }
                 }
+                val deletedReason = if (execution == NativeDeleteExecution.EXECUTED_WITH_VENDOR_SHADOW) {
+                    "deleted_vendor_recycle_shadow"
+                } else {
+                    "deleted_verified"
+                }
                 when (fileState) {
-                    SourceExistence.GONE -> Quad(DeleteStatus.DELETED, idxState, "COMPLETED", "deleted_verified")
+                    SourceExistence.GONE -> Quad(DeleteStatus.DELETED, idxState, "COMPLETED", deletedReason)
                     SourceExistence.EXISTS -> Quad(DeleteStatus.KEPT, idxState, "COMPLETED", "still_exists_after_delete")
                     SourceExistence.UNKNOWN -> Quad(DeleteStatus.UNKNOWN, idxState, "DELETE_UNKNOWN", "post_delete_unverified")
                 }
@@ -828,16 +938,22 @@ class VaultSessionManager(
 
     private data class Quad<A, B, C, D>(val a: A, val b: B, val c: C, val d: D)
 
-    private fun hashStream(input: InputStream): Pair<Long, String> {
+    private fun hashStream(
+        sessionId: String, input: InputStream, cancelled: AtomicBoolean, progress: (Long) -> Unit
+    ): Pair<Long, String> {
         val digest = MessageDigest.getInstance("SHA-256")
         val buf = ByteArray(VprivFormat.DEFAULT_CHUNK_SIZE)
         var total = 0L
-        input.use { stream ->
+        input.useForTransfer(sessionId) { stream ->
+            progress(0)
             while (true) {
+                if (cancelled.get()) throw IOException("Source check cancelled")
                 val n = stream.read(buf)
                 if (n < 0) break
+                if (n == 0) throw IOException("Source check stalled")
                 digest.update(buf, 0, n)
                 total += n.toLong()
+                progress(total)
             }
         }
         return total to VprivFormat.toHex(digest.digest())
@@ -852,6 +968,44 @@ class VaultSessionManager(
         val session = requireSessionLocked(sessionId)
         session.database.getVaultItem(itemId)
             ?: throw IllegalArgumentException("Vault item not found")
+    }
+
+    fun renameVaultItem(sessionId: String, itemId: String, newName: String): VaultItemRecord =
+        synchronized(lock) {
+            val session = requireSessionLocked(sessionId)
+            check(!session.rebuilding) { "Index rebuild in progress" }
+            val existing = session.database.getVaultItem(itemId)
+                ?: throw IllegalArgumentException("Vault item not found")
+            val sanitized = sanitizeVaultDisplayName(newName, existing.ext)
+            if (!session.database.renameVaultItem(itemId, sanitized)) {
+                throw IllegalStateException("Failed to rename vault item")
+            }
+            session.database.getVaultItem(itemId) ?: existing.copy(displayName = sanitized)
+        }
+
+    fun deleteVaultItems(sessionId: String, itemIds: List<String>): Int = synchronized(lock) {
+        val session = requireSessionLocked(sessionId)
+        check(!session.rebuilding && session.activeCancels.isEmpty()) { "Vault busy" }
+        val uniqueIds = itemIds.asSequence().map { it.trim() }.filter { it.isNotEmpty() }.distinct().toList()
+        if (uniqueIds.isEmpty()) return 0
+        // Revoke active streams/readers in this session before unlinking .vpriv files.
+        proxy?.revokeVaultSession(session.sessionId)
+        for (reader in session.activeReaders) runCatching { reader.close() }
+        session.activeReaders.clear()
+
+        var deleted = 0
+        for (id in uniqueIds) {
+            val item = session.database.getVaultItem(id) ?: continue
+            val vprivFile = File(session.spaceDir, "${item.fileUuid}.vpriv")
+            if (vprivFile.exists() && !vprivFile.delete()) {
+                continue
+            }
+            if (session.database.deleteVaultItem(id)) {
+                deleted++
+            }
+        }
+        if (deleted > 0) syncDirectory(session.spaceDir)
+        deleted
     }
 
     fun readThumbnail(sessionId: String, itemId: String): ByteArray? {
@@ -1102,7 +1256,8 @@ class VaultSessionManager(
         itemId: String,
         outputSupplier: () -> OutputStream,
         readbackInputSupplier: (() -> InputStream?)? = null,
-        cancelled: AtomicBoolean? = null
+        cancelled: AtomicBoolean? = null,
+        onProgress: ((TransferProgress) -> Unit)? = null
     ): ExportResult {
         val opCancel = cancelled ?: AtomicBoolean(false)
         val item: VaultItemRecord
@@ -1120,22 +1275,28 @@ class VaultSessionManager(
         return try {
             val writeDigest = MessageDigest.getInstance("SHA-256")
             var written = 0L
+            onProgress?.invoke(TransferProgress(TransferStage.EXPORTING, 0, item.plaintextSize))
             VprivReader.open(file, vmkCopy).use { reader ->
-                outputSupplier().use { out ->
+                if (opCancel.get()) throw IOException("Export cancelled")
+                outputSupplier().useForTransfer(sessionId) { out ->
                     val buf = ByteArray(VprivFormat.DEFAULT_CHUNK_SIZE)
                     var pos = 0L
                     while (pos < reader.plaintextSize) {
                         if (opCancel.get()) throw IOException("Export cancelled")
                         val n = reader.readVideoRange(pos, buf.size, buf, 0)
                         if (n <= 0) throw VprivFormatException("Unexpected EOF during export")
+                        if (opCancel.get()) throw IOException("Export cancelled")
                         out.write(buf, 0, n)
                         writeDigest.update(buf, 0, n)
                         pos += n.toLong()
                         written += n.toLong()
+                        onProgress?.invoke(TransferProgress(TransferStage.EXPORTING, written, item.plaintextSize))
                     }
+                    if (opCancel.get()) throw IOException("Export cancelled")
                     out.flush()
                 }
             }
+            if (opCancel.get()) throw IOException("Export cancelled")
             val writtenSha = VprivFormat.toHex(writeDigest.digest())
             if (written != item.plaintextSize ||
                 (item.sha256Hex.isNotEmpty() && writtenSha != item.sha256Hex)
@@ -1148,14 +1309,17 @@ class VaultSessionManager(
             if (readbackStream != null) {
                 val readDigest = MessageDigest.getInstance("SHA-256")
                 var readCount = 0L
-                readbackStream.use { input ->
+                readbackStream.useForTransfer(sessionId) { input ->
+                    onProgress?.invoke(TransferProgress(TransferStage.VERIFYING_EXPORT, 0, written))
                     val buf = ByteArray(VprivFormat.DEFAULT_CHUNK_SIZE)
                     while (true) {
                         if (opCancel.get()) throw IOException("Export verification cancelled")
                         val n = input.read(buf)
                         if (n < 0) break
+                        if (n == 0 || readCount + n > written) throw VprivFormatException("Invalid export readback")
                         readDigest.update(buf, 0, n)
                         readCount += n.toLong()
+                        onProgress?.invoke(TransferProgress(TransferStage.VERIFYING_EXPORT, readCount, written))
                     }
                 }
                 val readSha = VprivFormat.toHex(readDigest.digest())
@@ -1164,7 +1328,11 @@ class VaultSessionManager(
                 }
                 readbackVerified = true
             }
-            ExportResult(written, writtenSha, readbackVerified)
+            synchronized(lock) {
+                if (opCancel.get()) throw IOException("Export cancelled")
+                requireSessionLocked(sessionId)
+                ExportResult(written, writtenSha, readbackVerified)
+            }
         } finally {
             VaultCrypto.wipe(vmkCopy)
             synchronized(lock) {
@@ -1236,6 +1404,19 @@ class VaultSessionManager(
     companion object {
         private val DB_HKDF_INFO = "db".toByteArray(StandardCharsets.UTF_8)
         private val FAILURE_BACKOFF_MS = longArrayOf(300L, 800L, 1500L, 3000L, 5000L)
+
+        fun sanitizeVaultDisplayName(raw: String, fallbackExt: String): String {
+            val cleaned = raw
+                .replace('/', '_')
+                .replace('\\', '_')
+                .replace("..", "_")
+                .filter { it.code >= 0x20 && it != '\u007F' }
+                .trim()
+            require(cleaned.isNotEmpty()) { "Display name must not be empty" }
+            val bounded = if (cleaned.length > 120) cleaned.substring(0, 120).trim() else cleaned
+            require(bounded.isNotEmpty()) { "Display name must not be empty" }
+            return if (bounded.contains('.') || fallbackExt.isBlank()) bounded else "$bounded.$fallbackExt"
+        }
 
         fun sanitizeExportFileName(raw: String, fallbackExt: String): String {
             val cleaned = raw

@@ -238,7 +238,19 @@ class SlotConfigStoreTest {
         assertTrue(manifest.contains("""android:fullBackupContent="@xml/backup_rules""""))
         assertTrue(manifest.contains("""android:dataExtractionRules="@xml/data_extraction_rules""""))
         assertTrue(manifest.contains("""android:usesCleartextTraffic="false""""))
+        assertTrue(manifest.contains("""android:networkSecurityConfig="@xml/network_security_config""""))
+        assertTrue(manifest.contains("""android.permission.INTERNET"""))
         assertFalse(manifest.contains("<provider"))
+
+        val netSecXml = File(appDir, "src/main/res/xml/network_security_config.xml").readText()
+        assertTrue(netSecXml.contains("""<base-config cleartextTrafficPermitted="false" />"""))
+        assertTrue(netSecXml.contains("""<domain includeSubdomains="false">127.0.0.1</domain>"""))
+
+        val singleItemSql = SqlCipherSpaceDatabase.buildQueryItemsSql(
+            "WHERE id = ? AND status = 'COMMITTED'",
+            limit = 1
+        )
+        assertTrue(singleItemSql.indexOf("ORDER BY created_at DESC") < singleItemSql.indexOf("LIMIT 1"))
 
         val backupXml = File(appDir, "src/main/res/xml/backup_rules.xml").readText()
         val extractXml = File(appDir, "src/main/res/xml/data_extraction_rules.xml").readText()

@@ -211,6 +211,25 @@ void main() {
     },
   );
 
+  testWidgets('interrupted operations are not labelled as a crash stack', (
+    tester,
+  ) async {
+    final fake = FakeVaultService(statusState: VaultStoreStatus.ready)
+      ..debugCrashText =
+          '[上次运行轨迹]\n19:15:46 | SCANNER_START id=1 folderMode=false';
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [vaultServiceProvider.overrideWithValue(fake)],
+        child: const VideoPrivate(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('异常或中断记录（Debug 已脱敏）'), findsOneWidget);
+    expect(find.text('上次崩溃堆栈（Debug 已脱敏）'), findsNothing);
+    await tester.tap(find.text('关闭'));
+    await tester.pumpAndSettle();
+  });
+
   testWidgets(
     'Debug crash popup appears automatically on launch when previous crash stack exists',
     (tester) async {

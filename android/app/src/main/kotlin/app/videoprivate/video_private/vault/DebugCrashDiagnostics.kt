@@ -34,7 +34,7 @@ class DebugCrashDiagnostics(private val context: Context) {
             }
             inMemorySteps.clear()
         }
-        breadcrumb("APP_CREATE sdk=${Build.VERSION.SDK_INT} abi=${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"}")
+        breadcrumb("APP_CREATE pid=${android.os.Process.myPid()} sdk=${Build.VERSION.SDK_INT} abi=${Build.SUPPORTED_ABIS.firstOrNull() ?: "?"}")
 
         val previousHandler = Thread.getDefaultUncaughtExceptionHandler()
         Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
@@ -128,7 +128,8 @@ class DebugCrashDiagnostics(private val context: Context) {
                 "PICK_LAUNCH",
                 "PICK_RESULT",
                 "VAULT_IMPORT_",
-                "SCANNER_",
+                "SCANNER_START",
+                "BATCH_IMPORT_START",
                 "MEDIA3_",
                 "MPV_",
                 "PLAYER_PAGE_INIT",
@@ -136,7 +137,7 @@ class DebugCrashDiagnostics(private val context: Context) {
             ).any { lastLine.contains(it) } && !lastLine.contains("APP_DESTROY")
             if (interruptedCritical) hasAbnormalSignal = true
             if (hasAbnormalSignal) {
-                sections.add("[上次崩溃前最后执行轨迹]\n$prevTrace")
+                sections.add("[上次运行轨迹]\n$prevTrace")
                 synchronized(lock) { runCatching { previousTraceFile.delete() } }
             }
         }
@@ -207,8 +208,11 @@ class DebugCrashDiagnostics(private val context: Context) {
             }
 
             val sb = StringBuilder("[Android ProcessExitInfo]\n")
+            val timeFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss.SSS", Locale.US)
             for (info in targetList) {
-                sb.append("• reason=").append(exitReasonName(info.reason))
+                sb.append("• ").append(timeFormat.format(Date(info.timestamp)))
+                    .append(" pid=").append(info.pid)
+                    .append(" reason=").append(exitReasonName(info.reason))
                     .append(" status=").append(info.status)
                     .append(" importance=").append(info.importance)
                     .append(" pssKB=").append(info.pss).append('\n')

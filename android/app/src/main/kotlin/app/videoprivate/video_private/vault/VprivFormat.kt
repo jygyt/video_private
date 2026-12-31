@@ -435,7 +435,7 @@ object VprivWriter {
                     if (cancelled?.get() == true) {
                         throw VprivFormatException("Write cancelled")
                     }
-                    val readCount = readFullChunk(videoStream, chunkBuf)
+                    val readCount = readFullChunk(videoStream, chunkBuf, cancelled)
                     if (readCount <= 0) break
                     val plainSlice = if (readCount == chunkBuf.size) chunkBuf else chunkBuf.copyOf(readCount)
                     sha256.update(plainSlice)
@@ -496,11 +496,13 @@ object VprivWriter {
         }
     }
 
-    private fun readFullChunk(stream: InputStream, buffer: ByteArray): Int {
+    private fun readFullChunk(stream: InputStream, buffer: ByteArray, cancelled: AtomicBoolean?): Int {
         var offset = 0
         while (offset < buffer.size) {
+            if (cancelled?.get() == true) throw VprivFormatException("Write cancelled")
             val n = stream.read(buffer, offset, buffer.size - offset)
             if (n < 0) break
+            if (n == 0) throw VprivFormatException("Source made no read progress")
             offset += n
         }
         return offset
@@ -721,7 +723,8 @@ object VprivVerifier {
         file: File,
         vmk: ByteArray,
         expected: VprivWriteResult? = null,
-        cancelled: AtomicBoolean? = null
+        cancelled: AtomicBoolean? = null,
+        onProgress: ((Long) -> Unit)? = null
     ): VprivVerifiedInfo {
         VprivReader.open(file, vmk).use { reader ->
             val thumbBytes = reader.readThumbnail()
@@ -754,7 +757,9 @@ object VprivVerifier {
                 if (n <= 0) throw VprivFormatException("Unexpected EOF during full readback")
                 digest.update(buf, 0, n)
                 pos += n.toLong()
+                onProgress?.invoke(pos)
             }
+            if (cancelled?.get() == true) throw VprivFormatException("Verification cancelled")
             if (pos != reader.plaintextSize) {
                 throw VprivFormatException("Readback length mismatch")
             }

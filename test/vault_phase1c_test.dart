@@ -8,10 +8,12 @@ import 'package:video_private/features/auth/auth_controller.dart';
 import 'package:video_private/features/auth/vault_service.dart';
 import 'package:video_private/features/player/engine.dart';
 import 'package:video_private/features/player/player_page.dart';
+import 'package:video_private/features/scanner/local_scanner_service.dart';
 import 'package:video_private/features/vault/vault_controller.dart';
 import 'package:video_private/main.dart';
 
 import 'auth_phase1b_test.dart' show FakeVaultService;
+import 'scanner_m3u8_test.dart' show FakeLocalScannerService;
 
 class _FakePrivateEngine extends VideoEngine {
   _FakePrivateEngine(
@@ -46,6 +48,111 @@ class _FakePrivateEngine extends VideoEngine {
 }
 
 void main() {
+  Future<FakeVaultService> launchInterruptedImport(
+    WidgetTester tester, {
+    required bool hasResult,
+    bool expired = false,
+  }) async {
+    final service =
+        FakeVaultService(
+            statusState: VaultStoreStatus.ready,
+            password: 'RealMaster#2026',
+          )
+          ..pendingPicker = PickerRecovery(
+            requestId: 'request-1',
+            canResume: hasResult,
+          )
+          ..pickerGrantExpired = expired;
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [
+          vaultServiceProvider.overrideWithValue(service),
+          localScannerServiceProvider.overrideWithValue(
+            FakeLocalScannerService(),
+          ),
+        ],
+        child: const VideoPrivate(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.byKey(const Key('picker_recovery')), findsNothing);
+    await tester.enterText(
+      find.byKey(const Key('login_password')),
+      'RealMaster#2026',
+    );
+    await tester.tap(find.byKey(const Key('login_submit')));
+    await tester.pumpAndSettle();
+    expect(service.resumedImports, 0);
+    expect(find.byKey(const Key('picker_recovery')), findsOneWidget);
+    return service;
+  }
+
+  testWidgets(
+    'restored picker waits for unlock and explicit copy confirmation',
+    (tester) async {
+      final service = await launchInterruptedImport(tester, hasResult: true);
+      service.nextImportedItem = VaultItem.fromMap({
+        'id': 'resumed',
+        'name': 'clip.mov',
+      });
+      await tester.tap(find.text('继续导入'));
+      await tester.pumpAndSettle();
+      expect(service.resumedImports, 1);
+      expect(service.importCalls, 0);
+      expect(service.deleteOriginalCalls, 0);
+      expect(find.text('clip.mov'), findsOneWidget);
+      expect(find.byKey(const Key('picker_recovery')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'missing picker result offers re-selection and can be dismissed',
+    (tester) async {
+      final service = await launchInterruptedImport(tester, hasResult: false);
+      expect(find.text('继续导入'), findsNothing);
+      expect(find.text('重新选择'), findsOneWidget);
+      await tester.tap(find.text('忽略'));
+      await tester.pumpAndSettle();
+      expect(service.pendingPicker, isNull);
+      expect(service.resumedImports, 0);
+      expect(find.byKey(const Key('picker_recovery')), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'expired picker grant keeps the vault unlocked and offers a retry',
+    (tester) async {
+      final service = await launchInterruptedImport(
+        tester,
+        hasResult: true,
+        expired: true,
+      );
+      await tester.tap(find.text('继续导入'));
+      await tester.pumpAndSettle();
+      expect(service.lockCalls, 0);
+      expect(find.textContaining('请重新选择'), findsOneWidget);
+      expect(find.byKey(const Key('picker_recovery')), findsNothing);
+      expect(find.byKey(const Key('vault_import_copy')), findsOneWidget);
+      expect(find.textContaining('已加密复制到私密库'), findsNothing);
+    },
+  );
+
+  testWidgets(
+    'retry after missing result opens folders without another external picker',
+    (tester) async {
+      final service = await launchInterruptedImport(tester, hasResult: false);
+      await tester.tap(find.text('重新选择'));
+      await tester.pumpAndSettle();
+      expect(find.text('内部存储'), findsOneWidget);
+      expect(find.byKey(const Key('scanner_delete_toggle')), findsNothing);
+      expect(service.pendingPicker, isNull);
+      expect(service.importCalls, 0);
+      await tester.binding.handlePopRoute();
+      await tester.pumpAndSettle();
+      expect(find.byKey(const Key('picker_recovery')), findsNothing);
+    },
+  );
+
   testWidgets(
     'Phase 1C: copy-only import, private playback grant + revoke on exit, decrypted export, and wipe on lock',
     (tester) async {

@@ -66,6 +66,7 @@ class BatchImportSummary {
     required this.failed,
     required this.deleted,
     required this.kept,
+    this.vendorShadow = 0,
   });
 
   final int imported;
@@ -73,6 +74,7 @@ class BatchImportSummary {
   final int failed;
   final int deleted;
   final int kept;
+  final int vendorShadow;
 
   factory BatchImportSummary.fromMap(Map<Object?, Object?> map) =>
       BatchImportSummary(
@@ -81,13 +83,27 @@ class BatchImportSummary {
         failed: (map['failed'] as num?)?.toInt() ?? 0,
         deleted: (map['deleted'] as num?)?.toInt() ?? 0,
         kept: (map['kept'] as num?)?.toInt() ?? 0,
+        vendorShadow: (map['vendorShadow'] as num?)?.toInt() ?? 0,
       );
+}
+
+class LocalScanResult {
+  const LocalScanResult({required this.items, this.folders = const []});
+
+  final List<ScannedMediaItem> items;
+  final List<String> folders;
 }
 
 abstract class LocalScannerService {
   Future<bool> hasAllFilesAccess();
   Future<bool> requestAllFilesAccess();
-  Future<List<ScannedMediaItem>> scanLocalVideos();
+
+  /// A null folder scans recursively. An empty string lists the storage root.
+  Future<LocalScanResult> scanLocalVideos({
+    required int requestId,
+    String? folder,
+  });
+  Future<void> cancelScan(int requestId);
   Future<BatchImportSummary> importScannedItems({
     required String sessionId,
     required List<ScannedMediaItem> items,
@@ -113,12 +129,30 @@ class MethodChannelLocalScannerService implements LocalScannerService {
   }
 
   @override
-  Future<List<ScannedMediaItem>> scanLocalVideos() async {
-    final rows = await _channel.invokeListMethod<Object?>('scanLocalVideos');
-    return [
-      for (final row in rows ?? const [])
-        if (row is Map<Object?, Object?>) ScannedMediaItem.fromMap(row),
-    ];
+  Future<LocalScanResult> scanLocalVideos({
+    required int requestId,
+    String? folder,
+  }) async {
+    final result = await _channel.invokeMapMethod<String, Object?>(
+      'scanLocalVideos',
+      {'requestId': requestId, 'folder': folder},
+    );
+    return LocalScanResult(
+      folders: (result?['folders'] as List?)?.cast<String>() ?? const [],
+      items: [
+        for (final row in result?['items'] as List? ?? const [])
+          if (row is Map<Object?, Object?>) ScannedMediaItem.fromMap(row),
+      ],
+    );
+  }
+
+  @override
+  Future<void> cancelScan(int requestId) async {
+    try {
+      await _channel.invokeMethod<void>('cancelScan', {'requestId': requestId});
+    } on MissingPluginException {
+      // Android also cancels outstanding work when the Activity is destroyed.
+    }
   }
 
   @override

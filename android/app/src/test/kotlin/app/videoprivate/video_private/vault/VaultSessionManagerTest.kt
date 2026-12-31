@@ -50,6 +50,7 @@ private class FakeSpaceDatabase(
     val dbFile: File,
     val openedKeyCopy: ByteArray
 ) : VaultSpaceDatabase {
+    override var pendingPickerId: String? = null
     var closedAndCheckpointed: Boolean = false
         private set
     private val history = mutableMapOf<String, Long>()
@@ -104,6 +105,16 @@ private class FakeSpaceDatabase(
         check(!closedAndCheckpointed) { "Database already closed" }
     }
 
+    override fun renameVaultItem(itemId: String, newDisplayName: String): Boolean {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return false
+    }
+
+    override fun deleteVaultItem(itemId: String): Boolean {
+        check(!closedAndCheckpointed) { "Database already closed" }
+        return false
+    }
+
     override fun listVaultItems(): List<VaultItemRecord> {
         check(!closedAndCheckpointed) { "Database already closed" }
         return emptyList()
@@ -151,6 +162,28 @@ private class FakeSpaceDatabase(
 class VaultSessionManagerTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun finishingWithNoPickerCallbackCannotLeaveTheNextLaunchUnlocked() {
+        val root = tempFolder.newFolder("abandoned_picker")
+        val manager = VaultSessionManager(
+            root, SlotConfigStore(root, FastTestArgon2()),
+            dbOpener = { file, key -> FakeSpaceDatabase(file, key.copyOf()) }
+        )
+        val runtime = VaultAppRuntimeHolder(root, vaultManager = manager)
+        try {
+            val sid = manager.setup("私密空间", "Passphrase#2026".toCharArray()).sessionId!!
+            assertTrue(manager.isSessionValid(sid))
+            runtime.onActivityDestroyed(isFinishing = true, isChangingConfigurations = false, pickerAbandoned = true)
+            assertTrue(runtime.vaultManager.status().locked)
+            assertFalse(manager.isSessionValid(sid))
+            val next = manager.unlock("Passphrase#2026".toCharArray()).snapshot.sessionId!!
+            runtime.onActivityDestroyed(isFinishing = false, isChangingConfigurations = true, pickerAbandoned = true)
+            assertFalse(manager.isSessionValid(next))
+        } finally {
+            runtime.shutdownForTests()
+        }
+    }
 
     @Test
     fun setupUnlockLockInvalidatesOldSessionCheckpointsDbAndWipesVmk() {

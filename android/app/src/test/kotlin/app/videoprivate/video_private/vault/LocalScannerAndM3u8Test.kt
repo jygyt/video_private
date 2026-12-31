@@ -4,12 +4,14 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.util.concurrent.CancellationException
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
@@ -18,6 +20,51 @@ import kotlin.random.Random
 class LocalScannerAndM3u8Test {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun folderListingOnlyShowsDirectChildrenAndKeepsBrowserAndBundleMetadata() {
+        val root = tempFolder.newFolder("local")
+        val folder = File(root, "Download").apply { mkdirs() }
+        File(folder, "Clips").apply { mkdirs() }.resolve("deep.mp4").writeBytes(makeFakeMp4(64))
+        File(folder, ".hidden").mkdirs()
+        File(folder, "cut.ts").writeBytes(makeFakeTsPacket(1, 512))
+        File(folder, "movie.m3u8").writeText("#EXTM3U\n#EXTINF:5,\ncut.ts\n")
+        File(folder, "raw").writeBytes(makeFakeMp4(64))
+        File(root, "DCIM").mkdir()
+        val listing = LocalVideoScanner.listFolder(root, "Download")
+        assertEquals(listOf("Clips"), listing.folders)
+        assertEquals(setOf("movie", "raw"), listing.items.map { it.displayName }.toSet())
+        assertTrue(listing.items.all { it.folderLabel == "Download" && it.isBrowserDownload })
+        assertEquals(5000L, listing.items.single { it.kind == ScannedMediaKind.M3U8_BUNDLE }.durationMs)
+        val top = LocalVideoScanner.listFolder(root, "")
+        assertEquals(listOf("DCIM", "Download"), top.folders)
+        assertTrue(top.items.isEmpty())
+    }
+
+    @Test
+    fun folderListingRejectsTraversalAndExcludedAndroidDirectories() {
+        val root = tempFolder.newFolder("storage")
+        File(root, "Android/data/demo").mkdirs()
+        File(root, "Android/obb").mkdirs()
+        File(root, "Android/media").mkdirs()
+        assertEquals(listOf("media"), LocalVideoScanner.listFolder(root, "Android").folders)
+        for (path in listOf("..", "Android/../../", "Android/data/demo", "Android/obb", "/Android/media")) {
+            org.junit.Assert.assertThrows(SecurityException::class.java) {
+                LocalVideoScanner.listFolder(root, path)
+            }
+        }
+    }
+
+    @Test
+    fun cancelledScanStopsDuringTraversalAndDoesNotReturnPartialResults() {
+        val root = tempFolder.newFolder("cancel")
+        repeat(30) { File(root, "$it.mp4").writeBytes(makeFakeMp4(64)) }
+        var checks = 0
+        org.junit.Assert.assertThrows(CancellationException::class.java) {
+            LocalVideoScanner.scan(root, cancelled = { ++checks >= 5 })
+        }
+        assertEquals(5, checks)
+    }
 
     @Test
     fun scannerAggregatesM3u8SegmentsHidesLooseTsSkipsPartialAndTagsBrowserDownloads() {
@@ -82,6 +129,29 @@ class LocalScannerAndM3u8Test {
 
         val dcim = scanned.first { it.displayName == "VID_2026.mp4" }
         assertFalse(dcim.isBrowserDownload)
+    }
+
+    @Test
+    fun truncatedLargeEncryptedSegmentStreamsItsPrefixButFailsBeforeCommit() {
+        val dir = tempFolder.newFolder()
+        val key = Random(781).nextBytes(16)
+        File(dir, "enc.key").writeBytes(key)
+        val plain = Random(782).nextBytes(1024 * 1024)
+        val cipher = Cipher.getInstance("AES/CBC/PKCS5Padding")
+        cipher.init(Cipher.ENCRYPT_MODE, SecretKeySpec(key, "AES"), IvParameterSpec(ByteArray(16)))
+        val ciphertext = cipher.doFinal(plain)
+        File(dir, "part.ts").writeBytes(ciphertext.copyOf(ciphertext.size - 1))
+        val playlist = File(dir, "index.m3u8").apply {
+            writeText("#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=\"enc.key\"\n#EXTINF:5,\npart.ts\n#EXT-X-ENDLIST\n")
+        }
+        M3u8PlaylistInputStream(M3u8Parser.parseLocalPlaylist(playlist)!!).use { stream ->
+            val prefix = ByteArray(1024)
+            assertEquals(prefix.size, stream.read(prefix))
+            assertArrayEquals(plain.copyOf(prefix.size), prefix)
+            assertThrows(java.io.IOException::class.java) {
+                while (stream.read(prefix) >= 0) { /* drain */ }
+            }
+        }
     }
 
     @Test
@@ -155,6 +225,17 @@ class LocalScannerAndM3u8Test {
         assertFalse(File(bundleDir, "seg_0.ts").exists())
         assertFalse(File(bundleDir, "seg_1.ts").exists())
         assertFalse(bundleDir.exists())
+    }
+
+    @Test
+    fun vendorHwbkShadowBackupIsReportedExplicitlyAfterDelete() {
+        val dir = tempFolder.newFolder("vendor_shadow")
+        val video = File(dir, "clip.mp4").apply { writeBytes(makeFakeMp4(1024)) }
+        // Simulate Huawei FUSE creating a hidden .<name>.hwbk shadow file next to deleted media.
+        File(dir, ".clip.mp4.hwbk").writeBytes(ByteArray(1024))
+        val exec = LocalFileSourceAccessor.executePermanentDelete("file://${video.absolutePath}")
+        assertEquals(NativeDeleteExecution.EXECUTED_WITH_VENDOR_SHADOW, exec)
+        assertFalse(video.exists())
     }
 
     private fun makeFakeTsPacket(fill: Int, size: Int): ByteArray {

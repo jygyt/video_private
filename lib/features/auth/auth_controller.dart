@@ -73,8 +73,11 @@ final authProvider = NotifierProvider<AuthController, AuthState>(
 
 class AuthController extends Notifier<AuthState> {
   Duration? _backgroundedAt;
+  Timer? _backgroundLock;
+  int _lifecycleRevision = 0;
   bool _bootstrapped = false;
-  int _activeSystemPickers = 0;
+  final _activeSystemPickers = <Object>{};
+  final _deleteConfirmation = Object();
 
   VaultService get _service => ref.read(vaultServiceProvider);
   MonotonicClock get _clock => ref.read(monotonicClockProvider);
@@ -83,11 +86,21 @@ class AuthController extends Notifier<AuthState> {
   AuthState build() {
     final service = ref.read(vaultServiceProvider);
     service.setOnNativeScreenLocked(onNativeScreenLock);
+    service.setOnDeleteConfirmation((sid, visible) {
+      if (!ref.mounted || state.sessionId != sid || !state.isUnlocked) return;
+      if (visible) {
+        _activeSystemPickers.add(_deleteConfirmation);
+      } else {
+        _activeSystemPickers.remove(_deleteConfirmation);
+      }
+    });
     service.setOnPendingShares((count) {
       if (ref.mounted) state = state.copyWith(pendingShareCount: count);
     });
     ref.onDispose(() {
+      _backgroundLock?.cancel();
       service.setOnNativeScreenLocked(null);
+      service.setOnDeleteConfirmation(null);
       service.setOnPendingShares(null);
     });
     return const AuthState(phase: AuthPhase.loading);
@@ -303,12 +316,16 @@ class AuthController extends Notifier<AuthState> {
     final sid = state.sessionId;
     if (!state.isUnlocked || sid == null) return null;
     final summary = await _service.importPendingShares(sid);
-    if (ref.mounted) state = state.copyWith(pendingShareCount: 0);
+    if (!ref.mounted || state.sessionId != sid) return null;
+    state = state.copyWith(pendingShareCount: 0);
     return summary;
   }
 
   Future<void> lockNow({bool keepVeil = false}) async {
+    _backgroundLock?.cancel();
+    _backgroundLock = null;
     _backgroundedAt = null;
+    _activeSystemPickers.clear();
     if (ref.mounted) {
       final nextPhase = switch (state.phase) {
         AuthPhase.uninitialized => AuthPhase.uninitialized,
@@ -335,7 +352,6 @@ class AuthController extends Notifier<AuthState> {
 
   void onNativeScreenLock() {
     if (!ref.mounted) return;
-    _activeSystemPickers = 0;
     unawaited(lockNow(keepVeil: false));
   }
 
@@ -343,17 +359,19 @@ class AuthController extends Notifier<AuthState> {
   /// system file picker (ACTION_OPEN_DOCUMENT / ACTION_CREATE_DOCUMENT) is open.
   /// Privacy veil remains active and system screen-off still locks immediately.
   Future<T> runWithSystemPicker<T>(Future<T> Function() action) async {
-    _activeSystemPickers++;
+    final request = Object();
+    _activeSystemPickers.add(request);
     try {
       return await action();
     } finally {
-      if (_activeSystemPickers > 0) _activeSystemPickers--;
+      _activeSystemPickers.remove(request);
     }
   }
 
   Future<void> onLifecycleChanged(AppLifecycleState lifecycle) async {
     if (!ref.mounted) return;
-    final inSystemPicker = _activeSystemPickers > 0;
+    final revision = ++_lifecycleRevision;
+    final inSystemPicker = _activeSystemPickers.isNotEmpty;
     switch (lifecycle) {
       case AppLifecycleState.inactive:
         if (state.isUnlocked) {
@@ -365,17 +383,32 @@ class AuthController extends Notifier<AuthState> {
         if (state.isUnlocked) {
           state = state.copyWith(privacyVeil: true);
           if (!inSystemPicker) {
-            _backgroundedAt ??= _clock();
-            if (state.autoLockSeconds == 0) {
+            final start = _backgroundedAt ??= _clock();
+            final remaining =
+                Duration(seconds: state.autoLockSeconds) - (_clock() - start);
+            if (remaining <= Duration.zero) {
               await lockNow(keepVeil: true);
+            } else {
+              final sid = state.sessionId;
+              _backgroundLock ??= Timer(remaining, () {
+                _backgroundLock = null;
+                if (ref.mounted && state.sessionId == sid && state.isUnlocked) {
+                  unawaited(lockNow(keepVeil: true));
+                }
+              });
             }
           }
         }
       case AppLifecycleState.detached:
-        if (state.isUnlocked && !inSystemPicker) {
+        if (state.isUnlocked) {
           await lockNow(keepVeil: true);
         }
       case AppLifecycleState.resumed:
+        _backgroundLock?.cancel();
+        _backgroundLock = null;
+        // The native call can keep copying long after the picker has closed.
+        // Only the trip to the picker is exempt from background auto-lock.
+        _activeSystemPickers.clear();
         if (state.isUnlocked) {
           final awaySince = _backgroundedAt;
           _backgroundedAt = null;
@@ -390,7 +423,11 @@ class AuthController extends Notifier<AuthState> {
           }
           final sid = state.sessionId;
           final stillValid = sid != null && await _service.verifySession(sid);
-          if (!ref.mounted) return;
+          if (!ref.mounted ||
+              revision != _lifecycleRevision ||
+              state.sessionId != sid) {
+            return;
+          }
           if (!stillValid) {
             await lockNow(keepVeil: false);
             return;

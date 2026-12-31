@@ -6,6 +6,7 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
+import org.junit.Assert.assertThrows
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -18,6 +19,9 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.nio.CharBuffer
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.FutureTask
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.random.Random
 
@@ -53,6 +57,7 @@ private class ImportTestArgon2 : Argon2Kdf {
 }
 
 private class InMemoryVaultSpaceDb : VaultSpaceDatabase {
+    override var pendingPickerId: String? = null
     private val history = mutableMapOf<String, Long>()
     private val items = linkedMapOf<String, VaultItemRecord>()
     val jobs = linkedMapOf<String, String>()
@@ -113,6 +118,18 @@ private class InMemoryVaultSpaceDb : VaultSpaceDatabase {
         }
     }
 
+    override fun renameVaultItem(itemId: String, newDisplayName: String): Boolean {
+        check(!closed)
+        val cur = items[itemId]?.takeIf { it.status == "COMMITTED" } ?: return false
+        items[itemId] = cur.copy(displayName = newDisplayName)
+        return true
+    }
+
+    override fun deleteVaultItem(itemId: String): Boolean {
+        check(!closed)
+        return items.remove(itemId) != null
+    }
+
     override fun listVaultItems(): List<VaultItemRecord> {
         check(!closed)
         return items.values.toList().reversed()
@@ -160,6 +177,150 @@ private class InMemoryVaultSpaceDb : VaultSpaceDatabase {
 class VaultImportExportTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    private val meta = VprivWriteMeta("large.mp4", "mp4", "video/mp4")
+
+    private fun withSession(test: (VaultSessionManager, String) -> Unit) {
+        val root = tempFolder.newFolder()
+        VaultSessionManager(
+            noBackupRoot = root,
+            slotStore = SlotConfigStore(root, ImportTestArgon2()),
+            dbOpener = { _, _ -> InMemoryVaultSpaceDb() },
+            delayHandler = {}
+        ).use { manager ->
+            test(manager, manager.setup("私密空间", "StrongPass#1C".toCharArray()).sessionId!!)
+        }
+    }
+
+    @Test
+    fun notificationProgressCountsVerificationAndNeverClaimsSuccessBeforeCommit() {
+        val size = 10L * 1024 * 1024 * 1024
+        val half = TransferProgress(TransferStage.ENCRYPTING, size / 2, size)
+        assertEquals(25, half.overallPercent(1, 1))
+        assertEquals(75, half.copy(stage = TransferStage.VERIFYING_EXPORT).overallPercent(1, 1))
+        assertEquals(62, half.overallPercent(2, 2))
+        assertEquals(99, half.copy(stage = TransferStage.VERIFYING_IMPORT, bytes = size).overallPercent(1, 1))
+        assertEquals(87, half.copy(stage = TransferStage.CHECKING_ORIGINAL).overallPercent(1, 1, true))
+        assertEquals(null, half.copy(total = null).overallPercent(1, 1))
+    }
+
+    @Test
+    fun progressTracksEachStreamIncludingFinalPartialChunkAndUnknownSourceSize() = withSession { manager, sid ->
+        val bytes = Random(33).nextBytes(2 * VprivFormat.DEFAULT_CHUNK_SIZE + 7)
+        val events = mutableListOf<TransferProgress>()
+        val item = manager.importCopyOnlyChecked(
+            sid, bytes.inputStream(), meta, onProgress = { events.add(it) }
+        ).record
+        val output = ByteArrayOutputStream()
+        manager.exportDecrypted(
+            sid, item.id, { output }, { output.toByteArray().inputStream() },
+            onProgress = { events.add(it) }
+        )
+        val phases = listOf(TransferStage.ENCRYPTING, TransferStage.VERIFYING_IMPORT,
+            TransferStage.EXPORTING, TransferStage.VERIFYING_EXPORT)
+        assertEquals(phases, events.map { it.stage }.distinct())
+        for (stage in phases) {
+            val steps = events.filter { it.stage == stage }
+            assertEquals(listOf(0L, 65536L, 131072L, bytes.size.toLong()), steps.map { it.bytes })
+            val expected = if (stage == TransferStage.ENCRYPTING) null else bytes.size.toLong()
+            assertTrue(steps.all { it.total == expected })
+        }
+        assertArrayEquals(bytes, output.toByteArray())
+    }
+
+    @Test
+    fun declaredSizeMismatchAndStalledReadNeverCommitOrLeaveTemporaryFiles() = withSession { manager, sid ->
+        val bytes = ByteArray(1234)
+        for (declared in listOf(1233L, 1235L)) {
+            assertThrows(VprivFormatException::class.java) {
+                manager.importCopyOnlyChecked(sid, bytes.inputStream(), meta, expectedSize = declared)
+            }
+        }
+        val stalled = object : ByteArrayInputStream(bytes) {
+            private var first = true
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (!first) return super.read(b, off, len)
+                first = false
+                return 0
+            }
+        }
+        assertThrows(VprivFormatException::class.java) {
+            manager.importCopyOnly(sid, stalled, meta)
+        }
+        assertTrue(manager.listVaultItems(sid).isEmpty())
+        assertFalse(tempFolder.root.walk().any { it.name.endsWith(".tmp") || it.extension == "vpriv" })
+    }
+
+    @Test
+    fun lockDuringLastVerificationChunkProtectsOriginalAndPriorImport() = withSession { manager, sid ->
+        val original = tempFolder.newFile("source.mp4").apply { writeBytes(Random(22).nextBytes(128)) }
+        val kept = manager.importCopyOnly(sid, ByteArray(33).inputStream(), meta)
+        assertThrows(VprivFormatException::class.java) {
+            original.inputStream().use { input ->
+                manager.importCopyOnlyChecked(sid, input, meta, expectedSize = original.length(), onProgress = {
+                    if (it.stage == TransferStage.VERIFYING_IMPORT && it.bytes == it.total) manager.lock()
+                })
+            }
+        }
+        assertArrayEquals(Random(22).nextBytes(128), original.readBytes())
+        assertFalse(tempFolder.root.walk().any { it.name.endsWith(".tmp") })
+        assertEquals(kept.fileUuid, tempFolder.root.walk().single { it.extension == "vpriv" }.nameWithoutExtension)
+    }
+
+    @Test
+    fun lockClosesBlockedProviderReadAndDoesNotPublishTheItem() = withSession { manager, sid ->
+        val reading = CountDownLatch(1)
+        val closed = CountDownLatch(1)
+        val source = object : InputStream() {
+            override fun read(): Int {
+                reading.countDown()
+                closed.await(5, TimeUnit.SECONDS)
+                return -1
+            }
+            override fun close() { closed.countDown() }
+        }
+        val task = FutureTask {
+            runCatching { manager.importCopyOnly(sid, source, meta) }.isFailure
+        }
+        Thread(task).start()
+        try {
+            assertTrue(reading.await(2, TimeUnit.SECONDS))
+            manager.lock()
+            assertTrue(closed.await(2, TimeUnit.SECONDS))
+            assertTrue(task.get(2, TimeUnit.SECONDS))
+            assertFalse(tempFolder.root.walk().any { it.name.endsWith(".tmp") || it.extension == "vpriv" })
+        } finally {
+            source.close()
+        }
+    }
+
+    @Test
+    fun rebuildingCannotTreatAnActiveImportAsAbandoned() = withSession { manager, sid ->
+        val bytes = Random(80).nextBytes(1024)
+        val result = manager.importCopyOnlyChecked(sid, bytes.inputStream(), meta, onProgress = {
+            if (it.stage == TransferStage.VERIFYING_IMPORT && it.bytes == 0L) {
+                assertThrows(IllegalStateException::class.java) { manager.runHealthCheckAndRebuild(sid) }
+            }
+        })
+        assertEquals(result.record, manager.listVaultItems(sid).single())
+        assertEquals(1, manager.runHealthCheckAndRebuild(sid).healthyCount)
+    }
+
+    @Test
+    fun lockOnLastExportWriteClosesTargetAndPreventsFalseSuccessWithoutReadback() = withSession { manager, sid ->
+        val item = manager.importCopyOnly(sid, ByteArray(333).inputStream(), meta)
+        val target = object : ByteArrayOutputStream() {
+            var closed = false
+            override fun close() { closed = true }
+        }
+        assertThrows(IOException::class.java) {
+            manager.exportDecrypted(sid, item.id, { target }, onProgress = {
+                if (it.bytes == it.total) manager.lock()
+            })
+        }
+        assertTrue(target.closed)
+        assertTrue(tempFolder.root.walk().any { it.name == "${item.fileUuid}.vpriv" })
+    }
 
     @Test
     fun i01AndP02CopyOnlyImportPlayExportAndLockRevokesAllReadersAndProxy() {

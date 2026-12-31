@@ -13,12 +13,14 @@ class VaultState {
     this.thumbnails = const {},
     this.loading = false,
     this.busyMessage,
+    this.pickerRecovery,
   });
 
   final List<VaultItem> items;
   final Map<String, Uint8List> thumbnails;
   final bool loading;
   final String? busyMessage;
+  final PickerRecovery? pickerRecovery;
 
   VaultState copyWith({
     List<VaultItem>? items,
@@ -26,11 +28,16 @@ class VaultState {
     bool? loading,
     String? busyMessage,
     bool clearBusy = false,
+    PickerRecovery? pickerRecovery,
+    bool clearPicker = false,
   }) => VaultState(
     items: items ?? this.items,
     thumbnails: thumbnails ?? this.thumbnails,
     loading: loading ?? this.loading,
     busyMessage: clearBusy ? null : (busyMessage ?? this.busyMessage),
+    pickerRecovery: clearPicker
+        ? null
+        : (pickerRecovery ?? this.pickerRecovery),
   );
 }
 
@@ -40,6 +47,7 @@ final vaultProvider = NotifierProvider<VaultController, VaultState>(
 
 class VaultController extends Notifier<VaultState> {
   String? _loadedSessionId;
+  int _refreshId = 0;
 
   VaultService get _service => ref.read(vaultServiceProvider);
 
@@ -61,6 +69,7 @@ class VaultController extends Notifier<VaultState> {
   }
 
   Future<void> refresh() async {
+    final refreshId = ++_refreshId;
     final auth = ref.read(authProvider);
     final sid = auth.sessionId;
     if (!auth.isUnlocked || sid == null) {
@@ -72,22 +81,75 @@ class VaultController extends Notifier<VaultState> {
     state = state.copyWith(loading: true);
     try {
       final items = await _service.listItems(sid);
-      if (!ref.mounted || ref.read(authProvider).sessionId != sid) return;
+      if (!_isCurrent(sid) || refreshId != _refreshId) return;
       state = state.copyWith(items: items, loading: false);
       for (final item in items) {
         if (item.hasThumbnail && !state.thumbnails.containsKey(item.id)) {
           unawaited(_loadThumbnail(sid, item.id));
         }
       }
+      if (state.busyMessage != null) return;
+      final recovery = await _service.pickerRecovery(sid);
+      if (!_isCurrent(sid) ||
+          refreshId != _refreshId ||
+          state.busyMessage != null) {
+        return;
+      }
+      state = state.copyWith(
+        pickerRecovery: recovery,
+        clearPicker: recovery == null,
+      );
     } on VaultException catch (e) {
-      if (!ref.mounted) return;
+      if (!_isCurrent(sid) || refreshId != _refreshId) return;
       state = state.copyWith(loading: false);
       if (e.code == 'locked') {
         await ref.read(authProvider.notifier).lockNow();
       }
     } catch (_) {
-      if (!ref.mounted) return;
+      if (!_isCurrent(sid) || refreshId != _refreshId) return;
       state = state.copyWith(loading: false);
+    }
+  }
+
+  bool _isCurrent(String sid) =>
+      ref.mounted && ref.read(authProvider).sessionId == sid;
+
+  Future<bool?> resolvePickerRecovery(
+    PickerRecovery recovery, {
+    required bool resume,
+  }) async {
+    final sid = ref.read(authProvider).sessionId;
+    if (sid == null ||
+        state.busyMessage != null ||
+        state.pickerRecovery?.requestId != recovery.requestId ||
+        (resume && !recovery.canResume)) {
+      return null;
+    }
+    ++_refreshId;
+    state = state.copyWith(
+      clearPicker: true,
+      loading: false,
+      busyMessage: resume ? '正在加密复制并校验，原片会保留…' : '正在更新导入记录…',
+    );
+    try {
+      // The picker has already returned. Background auto-lock must stay active.
+      final imported = await _service.resolvePickerRecovery(
+        sessionId: sid,
+        requestId: recovery.requestId,
+        resume: resume,
+      );
+      if (!_isCurrent(sid)) return null;
+      if (resume) await refresh();
+      return _isCurrent(sid) ? imported : null;
+    } on VaultException catch (e) {
+      if (!_isCurrent(sid)) return null;
+      if (e.code == 'locked') {
+        await ref.read(authProvider.notifier).lockNow();
+        return null;
+      }
+      rethrow;
+    } finally {
+      if (_isCurrent(sid)) state = state.copyWith(clearBusy: true);
     }
   }
 
@@ -114,7 +176,12 @@ class VaultController extends Notifier<VaultState> {
     if (!auth.isUnlocked || sid == null || state.busyMessage != null) {
       return null;
     }
-    state = state.copyWith(busyMessage: '正在流式加密并全量校验（仅复制，不删原片）…');
+    ++_refreshId;
+    state = state.copyWith(
+      clearPicker: true,
+      loading: false,
+      busyMessage: '正在流式加密并全量校验（仅复制，不删原片）…',
+    );
     try {
       final item = await ref
           .read(authProvider.notifier)
@@ -134,14 +201,15 @@ class VaultController extends Notifier<VaultState> {
       }
       return item;
     } on VaultException catch (e) {
-      if (!ref.mounted) return null;
+      if (!_isCurrent(sid)) return null;
       state = state.copyWith(clearBusy: true);
       if (e.code == 'locked') {
         await ref.read(authProvider.notifier).lockNow();
       }
       rethrow;
     } catch (_) {
-      if (ref.mounted) state = state.copyWith(clearBusy: true);
+      if (!_isCurrent(sid)) return null;
+      state = state.copyWith(clearBusy: true);
       rethrow;
     }
   }
@@ -185,18 +253,19 @@ class VaultController extends Notifier<VaultState> {
           .runWithSystemPicker(
             () => _service.exportPickDecrypted(sessionId: sid, itemId: item.id),
           );
-      if (!ref.mounted) return null;
+      if (!_isCurrent(sid)) return null;
       state = state.copyWith(clearBusy: true);
       return result;
     } on VaultException catch (e) {
-      if (!ref.mounted) return null;
+      if (!_isCurrent(sid)) return null;
       state = state.copyWith(clearBusy: true);
       if (e.code == 'locked') {
         await ref.read(authProvider.notifier).lockNow();
       }
       rethrow;
     } catch (_) {
-      if (ref.mounted) state = state.copyWith(clearBusy: true);
+      if (!_isCurrent(sid)) return null;
+      state = state.copyWith(clearBusy: true);
       rethrow;
     }
   }
@@ -210,19 +279,20 @@ class VaultController extends Notifier<VaultState> {
     state = state.copyWith(busyMessage: '正在执行空间健康检查与索引重建…');
     try {
       final report = await _service.runHealthCheckAndRebuild(sid);
-      if (!ref.mounted) return null;
+      if (!_isCurrent(sid)) return null;
       state = state.copyWith(clearBusy: true);
       await refresh();
-      return report;
+      return _isCurrent(sid) ? report : null;
     } on VaultException catch (e) {
-      if (!ref.mounted) return null;
+      if (!_isCurrent(sid)) return null;
       state = state.copyWith(clearBusy: true);
       if (e.code == 'locked') {
         await ref.read(authProvider.notifier).lockNow();
       }
       rethrow;
     } catch (_) {
-      if (ref.mounted) state = state.copyWith(clearBusy: true);
+      if (!_isCurrent(sid)) return null;
+      state = state.copyWith(clearBusy: true);
       rethrow;
     }
   }
@@ -235,27 +305,24 @@ class VaultController extends Notifier<VaultState> {
     }
     state = state.copyWith(busyMessage: '正在复核密文与原文件 SHA-256 并安全删除原片…');
     try {
-      final outcome = await ref
-          .read(authProvider.notifier)
-          .runWithSystemPicker(
-            () => _service.deleteOriginalVerified(
-              sessionId: sid,
-              itemId: item.id,
-            ),
-          );
-      if (!ref.mounted) return null;
+      final outcome = await _service.deleteOriginalVerified(
+        sessionId: sid,
+        itemId: item.id,
+      );
+      if (!_isCurrent(sid)) return null;
       state = state.copyWith(clearBusy: true);
       await refresh();
-      return outcome;
+      return _isCurrent(sid) ? outcome : null;
     } on VaultException catch (e) {
-      if (!ref.mounted) return null;
+      if (!_isCurrent(sid)) return null;
       state = state.copyWith(clearBusy: true);
       if (e.code == 'locked') {
         await ref.read(authProvider.notifier).lockNow();
       }
       rethrow;
     } catch (_) {
-      if (ref.mounted) state = state.copyWith(clearBusy: true);
+      if (!_isCurrent(sid)) return null;
+      state = state.copyWith(clearBusy: true);
       rethrow;
     }
   }

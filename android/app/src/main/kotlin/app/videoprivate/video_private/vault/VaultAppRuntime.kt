@@ -4,7 +4,6 @@ import android.content.Context
 import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
-import java.util.concurrent.atomic.AtomicInteger
 
 object ExternalFilePathGuard {
     fun isAllowedExternalFile(
@@ -28,9 +27,8 @@ object ExternalFilePathGuard {
 }
 
 /**
- * Process-scoped holder so Activity destruction/recreation (e.g., Huawei iAwareF /
- * Don't Keep Activities / system file picker transitions) never shuts down the
- * vault worker (preventing RejectedExecutionException) or wipes an active picker session.
+ * Workers live with the process. Picker callbacks belong to the originating
+ * Activity and cannot keep a session open after that Activity goes away.
  */
 class VaultAppRuntimeHolder(
     val noBackupRoot: File,
@@ -39,22 +37,11 @@ class VaultAppRuntimeHolder(
 ) {
     val vaultWorker: ExecutorService = Executors.newFixedThreadPool(4)
     val ioWorker: ExecutorService = Executors.newSingleThreadExecutor()
-    private val activeSystemPickers = AtomicInteger(0)
 
-    fun beginSystemPicker() {
-        activeSystemPickers.incrementAndGet()
-    }
-
-    fun endSystemPicker() {
-        activeSystemPickers.updateAndGet { cur -> if (cur > 0) cur - 1 else 0 }
-    }
-
-    fun isSystemPickerActive(): Boolean = activeSystemPickers.get() > 0
-
-    fun onActivityDestroyed(isFinishing: Boolean, isChangingConfigurations: Boolean) {
+    fun onActivityDestroyed(isFinishing: Boolean, isChangingConfigurations: Boolean, pickerAbandoned: Boolean) {
         // Never shut down process-scoped executors here; Flutter teardown may still
         // dispatch a final MethodChannel lock/cleanup call right after onDestroy().
-        if (isFinishing && !isChangingConfigurations && !isSystemPickerActive()) {
+        if (pickerAbandoned || (isFinishing && !isChangingConfigurations)) {
             vaultManager.lock()
         }
     }

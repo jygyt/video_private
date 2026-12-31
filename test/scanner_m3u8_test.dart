@@ -1,3 +1,6 @@
+import 'dart:async';
+
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -28,7 +31,13 @@ class FakeLocalScannerService implements LocalScannerService {
   }
 
   @override
-  Future<List<ScannedMediaItem>> scanLocalVideos() async => items;
+  Future<LocalScanResult> scanLocalVideos({
+    required int requestId,
+    String? folder,
+  }) async => LocalScanResult(items: items);
+
+  @override
+  Future<void> cancelScan(int requestId) async {}
 
   @override
   Future<BatchImportSummary> importScannedItems({
@@ -49,6 +58,154 @@ class FakeLocalScannerService implements LocalScannerService {
 }
 
 void main() {
+  const channel = MethodChannel('vp/scanner');
+  Future<FakeVaultService> openVault(
+    WidgetTester tester,
+    Future<Object?> Function(MethodCall) handler,
+  ) async {
+    final messenger = tester.binding.defaultBinaryMessenger;
+    messenger.setMockMethodCallHandler(channel, handler);
+    addTearDown(() => messenger.setMockMethodCallHandler(channel, null));
+    final vault = FakeVaultService(
+      statusState: VaultStoreStatus.ready,
+      startUnlocked: true,
+    );
+    await tester.pumpWidget(
+      ProviderScope(
+        overrides: [vaultServiceProvider.overrideWithValue(vault)],
+        child: const VideoPrivate(),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('私密库'));
+    await tester.pumpAndSettle();
+    return vault;
+  }
+
+  testWidgets('leaving a running scan cancels that native request', (
+    tester,
+  ) async {
+    final pending = Completer<Object?>();
+    int? started;
+    int? cancelled;
+    await openVault(tester, (call) async {
+      if (call.method == 'permissionStatus') return {'hasAllFilesAccess': true};
+      if (call.method == 'scanLocalVideos') {
+        started = (call.arguments as Map?)?['requestId'] as int?;
+        return pending.future;
+      }
+      if (call.method == 'cancelScan') {
+        cancelled = (call.arguments as Map)['requestId'] as int;
+      }
+      return null;
+    });
+    await tester.tap(find.byKey(const Key('open_local_scanner_btn')));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 500));
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    pending.complete({'items': [], 'folders': []});
+    await tester.pump();
+    expect(started, isNotNull);
+    expect(cancelled, started);
+    expect(find.text('私密库'), findsOneWidget);
+  });
+
+  testWidgets(
+    'switching from a slow scan loads the root and ignores a late result',
+    (tester) async {
+      final pending = Completer<Object?>();
+      int? recursiveId;
+      int? cancelledId;
+      await openVault(tester, (call) async {
+        if (call.method == 'permissionStatus') {
+          return {'hasAllFilesAccess': true};
+        }
+        final args = call.arguments as Map;
+        if (call.method == 'cancelScan') {
+          cancelledId = args['requestId'] as int;
+          return null;
+        }
+        if (args['folder'] == null) {
+          recursiveId = args['requestId'] as int;
+          return pending.future;
+        }
+        return {
+          'folders': ['Movies'],
+          'items': [],
+        };
+      });
+      await tester.tap(find.byKey(const Key('open_local_scanner_btn')));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      await tester.tap(find.text('停止扫描，按文件夹选择'));
+      await tester.pump();
+      await tester.pump(const Duration(milliseconds: 500));
+      pending.complete({
+        'items': [
+          {'name': 'stale.mp4'},
+        ],
+      });
+      await tester.pumpAndSettle();
+      expect(recursiveId, isNotNull);
+      expect(cancelledId, recursiveId);
+      expect(find.text('Movies'), findsOneWidget);
+      expect(find.text('stale.mp4'), findsNothing);
+    },
+  );
+
+  testWidgets('folder import stays in app and copies only the selected file', (
+    tester,
+  ) async {
+    final folders = <String?>[];
+    Map? batch;
+    final vault = await openVault(tester, (call) async {
+      if (call.method == 'permissionStatus') return {'hasAllFilesAccess': true};
+      if (call.method == 'scanLocalVideos') {
+        final path = (call.arguments as Map)['folder'] as String?;
+        folders.add(path);
+        if (path == '') {
+          return {
+            'folders': ['Download'],
+            'items': [],
+          };
+        }
+        return {
+          'folders': [],
+          'items': [
+            {'path': '/storage/emulated/0/Download/a.mp4', 'name': 'a.mp4'},
+            {'path': '/storage/emulated/0/Download/b.mp4', 'name': 'b.mp4'},
+          ],
+        };
+      }
+      if (call.method == 'importScannedItems') {
+        batch = call.arguments as Map;
+        return {'imported': 1, 'kept': 1};
+      }
+      throw StateError(call.method);
+    });
+    await tester.tap(find.text('按文件夹选择视频'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Download'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('a.mp4'));
+    await tester.pump();
+    await tester.tap(find.byKey(const Key('scanner_import_submit')));
+    await tester.pumpAndSettle();
+    expect(folders, ['', 'Download']);
+    expect(vault.importCalls, 0);
+    expect(batch!['deleteAfterVerify'], false);
+    expect(
+      (batch!['items'] as List).single['path'],
+      '/storage/emulated/0/Download/a.mp4',
+    );
+    expect(find.textContaining('已入库 1 项'), findsOneWidget);
+    await tester.binding.handlePopRoute();
+    await tester.pumpAndSettle();
+    expect(folders.last, '');
+    expect(find.text('a.mp4'), findsNothing);
+  });
+
   testWidgets(
     'Scanner filters browser downloads & M3U8 bundles and batch imports with optional verified delete',
     (tester) async {

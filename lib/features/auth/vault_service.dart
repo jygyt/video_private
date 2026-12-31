@@ -90,8 +90,7 @@ class VaultItem {
   final String sourceIndexState;
 
   String get sourceStatusLabel => switch (sourceDeleteState) {
-    'DELETED' =>
-      sourceIndexState == 'SYNCED' ? '原片已删除（索引已同步）' : '原片已删除',
+    'DELETED' => sourceIndexState == 'SYNCED' ? '原片已删除（索引已同步）' : '原片已删除',
     'UNKNOWN' => '删除结果待核对',
     'NOT_SUPPORTED' => '仅复制（来源不支持删原片）',
     _ => '原片已保留',
@@ -304,6 +303,13 @@ class VaultExportResult {
       );
 }
 
+class PickerRecovery {
+  const PickerRecovery({required this.requestId, required this.canResume});
+
+  final String requestId;
+  final bool canResume;
+}
+
 class ShareImportSummary {
   const ShareImportSummary({
     required this.imported,
@@ -325,6 +331,9 @@ class ShareImportSummary {
 
 abstract class VaultService {
   void setOnNativeScreenLocked(void Function()? handler);
+  void setOnDeleteConfirmation(
+    void Function(String sessionId, bool visible)? handler,
+  );
   void setOnPendingShares(void Function(int count)? handler);
   Future<VaultSnapshot> status();
   Future<VaultSnapshot> setup({
@@ -345,6 +354,12 @@ abstract class VaultService {
   Future<bool> verifySession(String sessionId);
 
   Future<List<VaultItem>> listItems(String sessionId);
+  Future<PickerRecovery?> pickerRecovery(String sessionId);
+  Future<bool> resolvePickerRecovery({
+    required String sessionId,
+    required String requestId,
+    required bool resume,
+  });
   Future<Uint8List?> readThumbnail({
     required String sessionId,
     required String itemId,
@@ -390,15 +405,25 @@ class MethodChannelVaultService implements VaultService {
   static const _channel = MethodChannel('vp/vault');
   static const _events = MethodChannel('vp/vault_events');
   void Function()? _onScreenLocked;
+  void Function(String sessionId, bool visible)? _onDeleteConfirmation;
   void Function(int count)? _onPendingShares;
 
   void _ensureEventHandler() {
-    if (_onScreenLocked == null && _onPendingShares == null) {
+    if (_onScreenLocked == null &&
+        _onDeleteConfirmation == null &&
+        _onPendingShares == null) {
       _events.setMethodCallHandler(null);
       return;
     }
     _events.setMethodCallHandler((call) async {
       if (call.method == 'screen_locked') _onScreenLocked?.call();
+      if (call.method == 'delete_confirmation') {
+        final args = call.arguments as Map;
+        _onDeleteConfirmation?.call(
+          args['sessionId'] as String,
+          args['visible'] == true,
+        );
+      }
       if (call.method == 'pending_share') {
         final count = (call.arguments as num?)?.toInt() ?? 0;
         _onPendingShares?.call(count);
@@ -409,6 +434,14 @@ class MethodChannelVaultService implements VaultService {
   @override
   void setOnNativeScreenLocked(void Function()? handler) {
     _onScreenLocked = handler;
+    _ensureEventHandler();
+  }
+
+  @override
+  void setOnDeleteConfirmation(
+    void Function(String sessionId, bool visible)? handler,
+  ) {
+    _onDeleteConfirmation = handler;
     _ensureEventHandler();
   }
 
@@ -529,6 +562,29 @@ class MethodChannelVaultService implements VaultService {
   }
 
   @override
+  Future<PickerRecovery?> pickerRecovery(String sessionId) async {
+    final map = await _callNullable<Map<Object?, Object?>>('pickerRecovery', {
+      'sessionId': sessionId,
+    });
+    if (map == null) return null;
+    return PickerRecovery(
+      requestId: map['requestId'] as String,
+      canResume: map['canResume'] == true,
+    );
+  }
+
+  @override
+  Future<bool> resolvePickerRecovery({
+    required String sessionId,
+    required String requestId,
+    required bool resume,
+  }) => _call<bool>('resolvePickerRecovery', {
+    'sessionId': sessionId,
+    'requestId': requestId,
+    'resume': resume,
+  });
+
+  @override
   Future<VaultItem?> importPickCopyOnly({
     required String sessionId,
     bool all = false,
@@ -571,10 +627,9 @@ class MethodChannelVaultService implements VaultService {
 
   @override
   Future<VaultHealthReport> runHealthCheckAndRebuild(String sessionId) async {
-    final map = await _call<Map<Object?, Object?>>(
-      'runHealthCheckAndRebuild',
-      {'sessionId': sessionId},
-    );
+    final map = await _call<Map<Object?, Object?>>('runHealthCheckAndRebuild', {
+      'sessionId': sessionId,
+    });
     return VaultHealthReport.fromMap(map);
   }
 

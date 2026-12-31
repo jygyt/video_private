@@ -57,7 +57,10 @@ private class MiniMockHttpServer(
                     val sb = StringBuilder()
                     sb.append("HTTP/1.1 ").append(resp.code).append(' ').append(resp.reason).append("\r\n")
                     for ((k, v) in resp.headers) sb.append(k).append(": ").append(v).append("\r\n")
-                    if (!resp.headers.keys.any { it.equals("Content-Length", true) }) {
+                    val hasChunked = resp.headers.any { (k, v) ->
+                        k.equals("Transfer-Encoding", true) && v.contains("chunked", true)
+                    }
+                    if (!hasChunked && !resp.headers.keys.any { it.equals("Content-Length", true) }) {
                         sb.append("Content-Length: ").append(resp.body.size).append("\r\n")
                     }
                     sb.append("Connection: close\r\n\r\n")
@@ -302,6 +305,61 @@ class NasStreamingTest {
             proxy.close()
             mockNas.close()
             targetHost.close()
+        }
+    }
+
+    @Test
+    fun webDavListDirectoryExecutesRealPropfindWithChunkedResponseAndRedirects() {
+        val xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <d:multistatus xmlns:d="DAV:">
+              <d:response><d:href>/dav/</d:href><d:propstat><d:prop><d:resourcetype><d:collection/></d:resourcetype></d:prop></d:propstat></d:response>
+              <d:response><d:href>/dav/clip.mkv</d:href><d:propstat><d:prop><d:displayname>clip.mkv</d:displayname><d:getcontentlength>4096</d:getcontentlength></d:prop></d:propstat></d:response>
+              <d:response><d:href>/dav/clip.srt</d:href><d:propstat><d:prop><d:displayname>clip.srt</d:displayname><d:getcontentlength>128</d:getcontentlength></d:prop></d:propstat></d:response>
+            </d:multistatus>
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val chunked = ByteArray(0).let {
+            val part1 = xml.copyOfRange(0, xml.size / 2)
+            val part2 = xml.copyOfRange(xml.size / 2, xml.size)
+            val buf = java.io.ByteArrayOutputStream()
+            buf.write("${part1.size.toString(16)}\r\n".toByteArray(StandardCharsets.US_ASCII))
+            buf.write(part1)
+            buf.write("\r\n".toByteArray(StandardCharsets.US_ASCII))
+            buf.write("${part2.size.toString(16)}\r\n".toByteArray(StandardCharsets.US_ASCII))
+            buf.write(part2)
+            buf.write("\r\n0\r\n\r\n".toByteArray(StandardCharsets.US_ASCII))
+            buf.toByteArray()
+        }
+
+        val server = MiniMockHttpServer { method, path, headers ->
+            assertEquals("PROPFIND", method)
+            assertEquals("1", headers["depth"])
+            if (path == "/old") {
+                MiniMockHttpServer.MockResp(301, "Moved Permanently", mapOf("Location" to "/dav/"))
+            } else {
+                MiniMockHttpServer.MockResp(
+                    207,
+                    "Multi-Status",
+                    mapOf("Content-Type" to "application/xml", "Transfer-Encoding" to "chunked"),
+                    chunked
+                )
+            }
+        }
+        try {
+            val cfg = NasServerConfig(
+                id = "s-propfind",
+                name = "Chunked DAV",
+                protocol = NasProtocol.WEBDAV,
+                baseUrl = "http://127.0.0.1:${server.port}/old",
+                allowPlaintextNoAuth = true
+            )
+            val entries = WebDavHttpClient.listDirectory(cfg)
+            assertEquals(1, entries.size)
+            assertEquals("clip.mkv", entries[0].name)
+            assertEquals(1, entries[0].pairedSubtitles.size)
+            assertEquals("clip.srt", entries[0].pairedSubtitles[0].name)
+        } finally {
+            server.close()
         }
     }
 }

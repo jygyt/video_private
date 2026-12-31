@@ -5,6 +5,8 @@ import org.bouncycastle.crypto.params.Argon2Parameters
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -47,6 +49,7 @@ private class Phase2FastArgon2 : Argon2Kdf {
 }
 
 private class Phase2SpaceMemoryDb(val dbFile: File) : VaultSpaceDatabase {
+    override var pendingPickerId: String? = null
     private val history = mutableMapOf<String, Long>()
     val items = linkedMapOf<String, VaultItemRecord>()
     val jobs = linkedMapOf<String, ImportJobRecord>()
@@ -108,6 +111,19 @@ private class Phase2SpaceMemoryDb(val dbFile: File) : VaultSpaceDatabase {
         }
     }
 
+    override fun renameVaultItem(itemId: String, newDisplayName: String): Boolean {
+        check(!closed)
+        val cur = items[itemId]?.takeIf { it.status == "COMMITTED" } ?: return false
+        items[itemId] = cur.copy(displayName = newDisplayName)
+        return true
+    }
+
+    override fun deleteVaultItem(itemId: String): Boolean {
+        check(!closed)
+        deleteRequests.entries.removeIf { it.value.itemId == itemId }
+        return items.remove(itemId) != null
+    }
+
     override fun listVaultItems(): List<VaultItemRecord> {
         check(!closed)
         return items.values.filter { it.status == "COMMITTED" }.toList().reversed()
@@ -158,6 +174,55 @@ private class Phase2SpaceMemoryDb(val dbFile: File) : VaultSpaceDatabase {
 class DualSpaceAndDedupTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
+
+    @Test
+    fun pickerRecoveryAfterProcessDeathRequiresOriginalSpaceAndExplicitSingleUse() {
+        val root = tempFolder.newFolder("picker_relaunch")
+        val dbs = mutableMapOf<File, Phase2SpaceMemoryDb>()
+        fun open() = VaultSessionManager(root, SlotConfigStore(root, Phase2FastArgon2()),
+            dbOpener = { file, _ ->
+                val db = Phase2SpaceMemoryDb(file)
+                db.pendingPickerId = dbs.put(file, db)?.pendingPickerId
+                db
+            }, delayHandler = {})
+        val requestId = open().use { manager ->
+            val sid = manager.setup("本地影院", "RealMaster#2026".toCharArray()).sessionId!!
+            manager.configureDecoyPassword(sid, "RealMaster#2026".toCharArray(), "GuestPass#1234".toCharArray())
+            manager.beginPickerImport(sid)
+        }
+        val result = ReturnedPickerResult(requestId, "content://media/video/42")
+        open().use { manager ->
+            assertThrows(SecurityException::class.java) { manager.pickerRecovery("expired", result) }
+            val guest = manager.unlock("GuestPass#1234".toCharArray()).snapshot.sessionId!!
+            assertNull(manager.pickerRecovery(guest, result))
+            assertThrows(IllegalStateException::class.java) { manager.finishPickerImport(guest, requestId, result) }
+            val sid = manager.unlock("RealMaster#2026".toCharArray()).snapshot.sessionId!!
+            assertFalse(manager.pickerRecovery(sid, null)!!.canResume)
+            assertTrue(manager.pickerRecovery(sid, result)!!.canResume)
+            assertTrue(manager.listVaultItems(sid).isEmpty())
+            assertEquals("content://media/video/42", manager.finishPickerImport(sid, requestId, result))
+            assertNull(manager.pickerRecovery(sid, result))
+            assertThrows(IllegalStateException::class.java) { manager.finishPickerImport(sid, requestId, result) }
+        }
+    }
+
+    @Test
+    fun stalePickerResultsCannotResumeOrDismissANewerSelection() {
+        val root = tempFolder.newFolder("picker_replaced")
+        VaultSessionManager(root, SlotConfigStore(root, Phase2FastArgon2()),
+            dbOpener = { file, _ -> Phase2SpaceMemoryDb(file) }).use { manager ->
+            val sid = manager.setup("本地影院", "RealMaster#2026".toCharArray()).sessionId!!
+            val old = manager.beginPickerImport(sid)
+            val current = manager.beginPickerImport(sid)
+            val late = ReturnedPickerResult(old, "content://media/video/1")
+            assertFalse(manager.pickerRecovery(sid, late)!!.canResume)
+            assertThrows(IllegalStateException::class.java) { manager.finishPickerImport(sid, old) }
+            assertThrows(IllegalStateException::class.java) { manager.finishPickerImport(sid, current, late) }
+            assertEquals(current, manager.pickerRecovery(sid, null)!!.requestId)
+            assertNull(manager.pickerRecovery(sid, ReturnedPickerResult(current, null)))
+            assertNull(manager.pickerRecovery(sid, null))
+        }
+    }
 
     @Test
     fun a04DualSpaceRejectsSamePasswordIsolatesDbsDirsAndBlocksDecoyAdmin() {

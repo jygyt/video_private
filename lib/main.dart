@@ -16,6 +16,7 @@ import 'features/nas/nas_service.dart';
 import 'features/player/player_page.dart';
 import 'features/scanner/scanner_page.dart';
 import 'features/settings/settings_page.dart';
+import 'features/vault/transfer_progress.dart';
 
 final _debugCrashNotifier = ValueNotifier<String?>(null);
 final _messengerKey = GlobalKey<ScaffoldMessengerState>();
@@ -78,6 +79,10 @@ final _router = Provider((ref) {
       GoRoute(path: '/auth', builder: (_, _) => const AuthGatePage()),
       GoRoute(path: '/', builder: (_, _) => const LibraryPage()),
       GoRoute(path: '/scanner', builder: (_, _) => const ScannerPage()),
+      GoRoute(
+        path: '/folders',
+        builder: (_, _) => const ScannerPage(browseFolders: true),
+      ),
       GoRoute(path: '/settings', builder: (_, _) => const SettingsPage()),
       GoRoute(
         path: '/nas-browse',
@@ -151,6 +156,7 @@ class _VideoPrivateState extends ConsumerState<VideoPrivate>
   Widget build(BuildContext context) {
     const accent = Color(0xffa5efd7);
     final showVeil = ref.watch(authProvider.select((s) => s.privacyVeil));
+    final sessionId = ref.watch(authProvider.select((s) => s.sessionId));
     return MaterialApp.router(
       title: 'Video Private',
       scaffoldMessengerKey: _messengerKey,
@@ -182,6 +188,10 @@ class _VideoPrivateState extends ConsumerState<VideoPrivate>
         fit: StackFit.expand,
         children: [
           child ?? const SizedBox.shrink(),
+          TransferOverlay(
+            sessionId: sessionId,
+            onLock: () => ref.read(authProvider.notifier).lockNow(),
+          ),
           if (showVeil)
             const ColoredBox(
               key: Key('privacy_veil'),
@@ -201,6 +211,9 @@ class _VideoPrivateState extends ConsumerState<VideoPrivate>
                 if (crashText == null || crashText.isEmpty) {
                   return const SizedBox.shrink();
                 }
+                final hasCrashStack =
+                    crashText.startsWith('[Debug Crash]') ||
+                    crashText.startsWith('[Java/Kotlin Crash] Uncaught/');
                 return ColoredBox(
                   color: Colors.black87,
                   child: Center(
@@ -218,9 +231,11 @@ class _VideoPrivateState extends ConsumerState<VideoPrivate>
                             mainAxisSize: MainAxisSize.min,
                             crossAxisAlignment: CrossAxisAlignment.stretch,
                             children: [
-                              const Text(
-                                '上次崩溃堆栈（Debug 已脱敏）',
-                                style: TextStyle(
+                              Text(
+                                hasCrashStack
+                                    ? '上次崩溃堆栈（Debug 已脱敏）'
+                                    : '异常或中断记录（Debug 已脱敏）',
+                                style: const TextStyle(
                                   fontSize: 18,
                                   fontWeight: FontWeight.w700,
                                   color: Color(0xffff8a80),
@@ -259,7 +274,9 @@ class _VideoPrivateState extends ConsumerState<VideoPrivate>
                                         ),
                                       );
                                     },
-                                    child: const Text('复制堆栈'),
+                                    child: Text(
+                                      hasCrashStack ? '复制堆栈' : '复制记录',
+                                    ),
                                   ),
                                   const SizedBox(width: 8),
                                   FilledButton(

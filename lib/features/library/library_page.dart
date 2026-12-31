@@ -67,6 +67,80 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     }
   }
 
+  Future<void> _resolvePicker(
+    PickerRecovery recovery, {
+    required bool ignore,
+  }) async {
+    final resume = !ignore && recovery.canResume;
+    if (!ignore) setState(() => _tab = _HomeTab.vault);
+    try {
+      final imported = await ref
+          .read(vaultProvider.notifier)
+          .resolvePickerRecovery(recovery, resume: resume);
+      if (!mounted || imported == null || ignore) return;
+      if (!resume) {
+        context.push('/folders');
+        return;
+      }
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(imported ? '已加密复制到私密库，原片已保留。' : '此视频已在私密库中，已跳过重复导入。'),
+          ),
+        );
+    } catch (e) {
+      if (!mounted) return;
+      final message = e is VaultException && e.code == 'unreadable'
+          ? '文件无法读取或授权已失效，请重新选择。'
+          : '上次的导入未能继续，原片已保留，请重新选择。';
+      ScaffoldMessenger.of(context)
+        ..clearSnackBars()
+        ..showSnackBar(SnackBar(content: Text(message)));
+    }
+  }
+
+  Widget _pickerNotice(PickerRecovery recovery, bool busy) {
+    return Container(
+      key: const Key('picker_recovery'),
+      margin: const EdgeInsets.only(top: 12),
+      padding: const EdgeInsets.fromLTRB(16, 14, 12, 10),
+      decoration: BoxDecoration(
+        color: const Color(0xff182b2b),
+        borderRadius: BorderRadius.circular(12),
+      ),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text(
+            recovery.canResume
+                ? '上次选中的视频尚未导入。继续后会加密复制到当前私密库，保留原片。'
+                : '上次选择文件时中断了。可以在应用内按文件夹重新选择视频。',
+          ),
+          const SizedBox(height: 8),
+          Row(
+            mainAxisAlignment: MainAxisAlignment.end,
+            children: [
+              TextButton(
+                onPressed: busy
+                    ? null
+                    : () => _resolvePicker(recovery, ignore: true),
+                child: const Text('忽略'),
+              ),
+              const SizedBox(width: 8),
+              FilledButton(
+                onPressed: busy
+                    ? null
+                    : () => _resolvePicker(recovery, ignore: false),
+                child: Text(recovery.canResume ? '继续导入' : '重新选择'),
+              ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   Future<void> _playVaultItem(VaultItem item) async {
     try {
       final video = await ref
@@ -89,7 +163,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       builder: (ctx) => AlertDialog(
         title: const Text('解密导出视频'),
         content: Text(
-          '将把「${item.name}」以明文形式导出到你接下来选择的目标位置。导出后文件不再受本应用私密沙盒保护，库内密文仍会保留。',
+          '将把「${item.name}」以明文形式导出到所选位置，库内密文仍会保留。部分存储位置不支持回读校验或自动清理。如果中断，请检查目标位置并删除残留文件。',
         ),
         actions: [
           TextButton(
@@ -153,7 +227,9 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       if (!mounted || outcome == null) return;
       final msg = switch (outcome.deleteStatus) {
         'DELETED' =>
-          outcome.indexStatus == 'SYNCED'
+          outcome.reason == 'deleted_vendor_recycle_shadow'
+              ? '原片已移出原路径，但检测到系统生成了防误删影子文件（如 .hwbk），请前往系统「文件管理 / 图库 → 最近删除」彻底清空。'
+              : outcome.indexStatus == 'SYNCED'
               ? '原片已永久删除，系统媒体索引已同步。'
               : '原片已永久删除（系统索引状态：${outcome.indexStatus}）。',
         'NOT_SUPPORTED' => '该来源不支持应用删除，原片已保留，请在原应用中清理。',
@@ -269,7 +345,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                                 builder: (context) => AlertDialog(
                                   title: const Text('私密库与本地播放'),
                                   content: const Text(
-                                    '当前版本支持离线登录、SQLCipher 空间加密、.vpriv 分块加密复制入库、内存流式解密播放与逐字节一致解密导出。\n\n当前阶段严格仅复制入库，不执行删除原片操作。',
+                                    '按文件夹选择视频可以直接在应用内播放或加密复制。全盘扫描可查找浏览器下载和 M3U8 缓存。两种方式都需要全文件访问权限，也可以使用系统选择器单独授权。\n\n默认保留原片。永久删除需单独确认并通过校验。',
                                   ),
                                   actions: [
                                     TextButton(
@@ -315,6 +391,8 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                             }
                           },
                         ),
+                        if (vault.pickerRecovery case final recovery?)
+                          _pickerNotice(recovery, vault.busyMessage != null),
                         if (pendingShares > 0) ...[
                           const SizedBox(height: 12),
                           Container(
@@ -736,22 +814,31 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
         FilledButton.icon(
+          onPressed: busy ? null : () => context.push('/folders'),
+          icon: const Icon(Icons.folder_open_rounded),
+          label: const Text('按文件夹选择视频'),
+        ),
+        const SizedBox(height: 10),
+        OutlinedButton.icon(
           key: const Key('open_local_scanner_btn'),
           onPressed: busy ? null : () => context.push('/scanner'),
           icon: const Icon(Icons.radar_rounded),
           label: const Text('扫描本地 / 浏览器 / M3U8 聚合导入'),
         ),
-        const SizedBox(height: 10),
-        OutlinedButton.icon(
-          key: const Key('vault_import_copy'),
-          onPressed: busy ? null : () => _importToVault(),
-          icon: const Icon(Icons.enhanced_encryption_outlined),
-          label: const Text('系统选择器单文件导入（仅复制）'),
-        ),
         const SizedBox(height: 6),
-        TextButton(
-          onPressed: busy ? null : () => _importToVault(all: true),
-          child: const Text('找不到视频？用系统选择器浏览所有文件'),
+        Wrap(
+          alignment: WrapAlignment.center,
+          children: [
+            TextButton(
+              key: const Key('vault_import_copy'),
+              onPressed: busy ? null : () => _importToVault(),
+              child: const Text('系统选择器选视频'),
+            ),
+            TextButton(
+              onPressed: busy ? null : () => _importToVault(all: true),
+              child: const Text('系统选择器选文件'),
+            ),
+          ],
         ),
       ],
     ),
@@ -767,6 +854,12 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
           onPressed: _picking ? null : () => _pick(),
           icon: const Icon(Icons.folder_open_rounded),
           label: Text(_picking ? '正在读取…' : '选择视频'),
+        ),
+        const SizedBox(height: 8),
+        OutlinedButton.icon(
+          onPressed: _picking ? null : () => context.push('/folders'),
+          icon: const Icon(Icons.folder_copy_outlined),
+          label: const Text('按文件夹选择视频'),
         ),
         const SizedBox(height: 8),
         OutlinedButton.icon(
