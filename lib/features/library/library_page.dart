@@ -9,6 +9,7 @@ import '../auth/auth_controller.dart';
 import '../auth/vault_service.dart';
 import '../nas/nas_controller.dart';
 import '../nas/nas_service.dart';
+import '../update/app_updater.dart';
 import '../vault/vault_controller.dart';
 import 'library.dart';
 
@@ -38,6 +39,14 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
   String? _selectedFolder;
   bool _vaultSelecting = false;
   final Set<String> _selectedVaultIds = <String>{};
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(
+      () => ref.read(appUpdateProvider.notifier).checkOnceSilently(),
+    );
+  }
 
   @override
   void dispose() {
@@ -562,6 +571,7 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
     final library = ref.read(libraryProvider.notifier);
     final vault = ref.watch(vaultProvider);
     final nas = ref.watch(nasProvider);
+    final updateState = ref.watch(appUpdateProvider);
     final pendingShares = ref.watch(
       authProvider.select((s) => s.pendingShareCount),
     );
@@ -674,6 +684,46 @@ class _LibraryPageState extends ConsumerState<LibraryPage> {
                         ),
                         if (vault.pickerRecovery case final recovery?)
                           _pickerNotice(recovery, vault.busyMessage != null),
+                        if (updateState.showBanner) ...[
+                          const SizedBox(height: 12),
+                          Container(
+                            key: const Key('app_update_banner'),
+                            padding: const EdgeInsets.all(12),
+                            decoration: BoxDecoration(
+                              color: const Color(0xff182b2b),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(color: accent.withAlpha(90)),
+                            ),
+                            child: Row(
+                              children: [
+                                Icon(Icons.system_update_rounded, color: accent),
+                                const SizedBox(width: 10),
+                                Expanded(
+                                  child: Text(
+                                    '发现新版本 v${updateState.availableRelease!.version}',
+                                    style: const TextStyle(fontSize: 13),
+                                  ),
+                                ),
+                                if (!updateState.availableRelease!.forceUpdate)
+                                  TextButton(
+                                    onPressed: () => ref
+                                        .read(appUpdateProvider.notifier)
+                                        .dismissBanner(),
+                                    child: const Text('忽略'),
+                                  ),
+                                FilledButton(
+                                  key: const Key('app_update_banner_btn'),
+                                  onPressed: () => showAppUpdateDialog(
+                                    context,
+                                    ref,
+                                    updateState.availableRelease!,
+                                  ),
+                                  child: const Text('更新'),
+                                ),
+                              ],
+                            ),
+                          ),
+                        ],
                         if (pendingShares > 0) ...[
                           const SizedBox(height: 12),
                           Container(

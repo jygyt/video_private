@@ -1,7 +1,7 @@
 name: video_private
 description: Offline Android video player with Media3 and libmpv.
 publish_to: none
-version: 0.1.0+1
+version: 0.2.0+2
 
 environment:
   sdk: ^3.14.4

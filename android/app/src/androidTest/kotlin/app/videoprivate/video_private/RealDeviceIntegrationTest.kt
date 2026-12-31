@@ -674,6 +674,18 @@ class RealDeviceIntegrationTest {
         }
     }
 
+    @Test
+    fun test09_realFastFullScanOnDeviceStorage() {
+        val root = android.os.Environment.getExternalStorageDirectory()
+        val t0 = System.nanoTime()
+        val items = LocalVideoScanner.scan(root)
+        val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+        val m3u8Count = items.count { it.kind == ScannedMediaKind.M3U8_BUNDLE }
+        val singleCount = items.count { it.kind == ScannedMediaKind.SINGLE_FILE }
+        recordMetric("REAL_FULL_SCAN_MS=$elapsedMs,TOTAL=${items.size},M3U8=$m3u8Count,SINGLE=$singleCount")
+        assertTrue("Full scan should complete under 10s, took ${elapsedMs}ms", elapsedMs < 10_000L)
+    }
+
     private data class PlaybackReport(
         val width: Int,
         val height: Int,
