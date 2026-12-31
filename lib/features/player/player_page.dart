@@ -67,6 +67,10 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
   late VideoEngine _engine;
   bool _switching = false;
   bool _advancingQueue = false;
+  bool _exiting = false;
+  bool _allowPop = false;
+  bool _engineReleasedOnExit = false;
+  bool _brightnessTouched = false;
   bool _visible = true;
   bool _automatic = true;
   bool _active = true;
@@ -320,30 +324,77 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     }
   }
 
-  @override
-  void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
+  Future<void> _exitPlayer() async {
+    if (_exiting) return;
+    _exiting = true;
     _hide?.cancel();
     _hudTimer?.cancel();
-    unawaited(
-      _deviceChannel.invokeMethod<void>('setBrightness', -1.0).catchError((_) {}),
-    );
-    unawaited(SystemChrome.setPreferredOrientations(const []));
-    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
-    final file = _currentFile;
     final engine = _engine;
+    final file = _currentFile;
+    final savedPos = engine.position;
+    final savedDur = engine.duration;
     engine.removeListener(_changed);
+    // Step 1: Unmount the native SurfaceView behind a solid #0C0E12 dark frame matching
+    // LibraryPage's background BEFORE popping the route so Hybrid Composition tears down cleanly.
+    if (mounted) setState(() => _visible = false);
+    if (_brightnessTouched) {
+      unawaited(
+        _deviceChannel.invokeMethod<void>('setBrightness', -1.0).catchError((_) {}),
+      );
+    }
+    if (_landscape) {
+      unawaited(SystemChrome.setPreferredOrientations(const []));
+    }
+    unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    _engineReleasedOnExit = true;
     unawaited(engine.close());
     final streamId = file.streamId;
     if (streamId != null) {
       unawaited(_vaultService.closePlaybackGrant(streamId));
     }
-    // Publish progress outside the route's teardown frame only if session stays unlocked.
-    final library = _library;
     if (_wasUnlockedOnDispose) {
-      Future.microtask(
-        () => library.remember(file, engine.position, engine.duration),
-      );
+      Future.microtask(() => _library.remember(file, savedPos, savedDur));
+    }
+    // Wait a few frames so Android SurfaceFlinger finishes removing the SurfaceView layer
+    // (and portrait rotation settles if landscape was active) on a solid dark frame before pop.
+    await Future<void>.delayed(Duration(milliseconds: _landscape ? 140 : 48));
+    if (!mounted) return;
+    setState(() => _allowPop = true);
+    if (mounted && context.canPop()) context.pop();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _hide?.cancel();
+    _hudTimer?.cancel();
+    if (!_exiting) {
+      if (_brightnessTouched) {
+        unawaited(
+          _deviceChannel.invokeMethod<void>('setBrightness', -1.0).catchError((_) {}),
+        );
+      }
+      if (_landscape) {
+        unawaited(SystemChrome.setPreferredOrientations(const []));
+      }
+      unawaited(SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge));
+    }
+    if (!_engineReleasedOnExit) {
+      final file = _currentFile;
+      final engine = _engine;
+      engine.removeListener(_changed);
+      unawaited(engine.close());
+      final streamId = file.streamId;
+      if (streamId != null) {
+        unawaited(_vaultService.closePlaybackGrant(streamId));
+      }
+      // Publish progress outside the route's teardown frame only if session stays unlocked.
+      final library = _library;
+      if (_wasUnlockedOnDispose) {
+        Future.microtask(
+          () => library.remember(file, engine.position, engine.duration),
+        );
+      }
     }
     super.dispose();
   }
@@ -459,6 +510,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
     final height = MediaQuery.sizeOf(context).height.clamp(240.0, 1400.0);
     final delta = -details.delta.dy / (height * 0.65);
     if (_verticalIsLeft) {
+      _brightnessTouched = true;
       _brightness = (_brightness + delta).clamp(0.02, 1.0);
       unawaited(
         _deviceChannel
@@ -693,13 +745,20 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
       total.toDouble(),
     );
     final seekable = total > 0 && engine.seekable;
-    return Scaffold(
-      backgroundColor: Colors.black,
-      body: Stack(
-        fit: StackFit.expand,
-        children: [
-          if (!_switching)
-            KeyedSubtree(key: ObjectKey(engine), child: engine.surface()),
+    return PopScope(
+      canPop: _allowPop,
+      onPopInvokedWithResult: (didPop, _) {
+        if (!didPop) unawaited(_exitPlayer());
+      },
+      child: Scaffold(
+        backgroundColor: _exiting ? const Color(0xff0c0e12) : Colors.black,
+        body: _exiting
+            ? const ColoredBox(color: Color(0xff0c0e12))
+            : Stack(
+                fit: StackFit.expand,
+                children: [
+                  if (!_switching)
+                    KeyedSubtree(key: ObjectKey(engine), child: engine.surface()),
           GestureDetector(
             key: const Key('player_gesture_layer'),
             behavior: HitTestBehavior.opaque,
@@ -809,7 +868,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                         child: const Text('重试'),
                       ),
                       TextButton(
-                        onPressed: () => context.pop(),
+                        onPressed: _exitPlayer,
                         child: const Text('返回列表'),
                       ),
                     ],
@@ -862,7 +921,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
                     alignment: Alignment.topCenter,
                     child: Row(
                       children: [
-                        BackButton(onPressed: () => context.pop()),
+                        BackButton(onPressed: _exitPlayer),
                         Expanded(
                           child: Text(
                             _currentFile.name,
@@ -1012,6 +1071,7 @@ class _PlayerPageState extends ConsumerState<PlayerPage>
             ),
           ],
         ],
+      ),
       ),
     );
   }

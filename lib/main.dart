@@ -93,17 +93,24 @@ final _router = Provider((ref) {
       ),
       GoRoute(
         path: '/play',
-        builder: (_, state) {
+        pageBuilder: (_, state) {
           final extra = state.extra;
-          if (extra is PlaybackRequest) {
-            return PlayerPage(
-              file: extra.initial,
-              queue: extra.queue,
-              initialIndex: extra.initialIndex,
-              resolveEntry: extra.resolveEntry,
-            );
-          }
-          return PlayerPage(file: extra! as LocalVideo);
+          final child = extra is PlaybackRequest
+              ? PlayerPage(
+                  file: extra.initial,
+                  queue: extra.queue,
+                  initialIndex: extra.initialIndex,
+                  resolveEntry: extra.resolveEntry,
+                )
+              : PlayerPage(file: extra! as LocalVideo);
+          return CustomTransitionPage<void>(
+            key: state.pageKey,
+            transitionDuration: const Duration(milliseconds: 120),
+            reverseTransitionDuration: const Duration(milliseconds: 120),
+            child: child,
+            transitionsBuilder: (_, animation, _, page) =>
+                FadeTransition(opacity: animation, child: page),
+          );
         },
       ),
     ],
